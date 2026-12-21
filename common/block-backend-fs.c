@@ -367,47 +367,10 @@ static int
 block_backend_fs_remove_store (BlockBackend *bend, const char *store_id)
 {
     FsPriv *priv = bend->be_priv;
-    char *block_dir = NULL;
-    GDir *dir1, *dir2;
-    const char *dname1, *dname2;
-    char *path1, *path2;
-
-    block_dir = g_build_filename (priv->block_dir, store_id, NULL);
-
-    dir1 = g_dir_open (block_dir, 0, NULL);
-    if (!dir1) {
-        g_free (block_dir);
-        return 0;
-    }
-
-    while ((dname1 = g_dir_read_name(dir1)) != NULL) {
-        path1 = g_build_filename (block_dir, dname1, NULL);
-
-        dir2 = g_dir_open (path1, 0, NULL);
-        if (!dir2) {
-            seaf_warning ("Failed to open block dir %s.\n", path1);
-            g_dir_close (dir1);
-            g_free (path1);
-            g_free (block_dir);
-            return -1;
-        }
-
-        while ((dname2 = g_dir_read_name(dir2)) != NULL) {
-            path2 = g_build_filename (path1, dname2, NULL);
-            g_unlink (path2);
-            g_free (path2);
-        }
-        g_dir_close (dir2);
-
-        g_rmdir (path1);
-        g_free (path1);
-    }
-
-    g_dir_close (dir1);
-    g_rmdir (block_dir);
+    char *block_dir = g_build_filename (priv->block_dir, store_id, NULL);
+    int ret = seaf_remove_store_dir (block_dir);
     g_free (block_dir);
-
-    return 0;
+    return ret;
 }
 
 static char *

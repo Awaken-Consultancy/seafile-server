@@ -2526,3 +2526,60 @@ get_canonical_path (const char *path)
 
     return ret;
 }
+
+/* List a directory completely before unlinking anything: deleting while
+ * iterating may skip entries (network filesystems). */
+static GPtrArray *
+list_dir_names (const char *path, int *error)
+{
+    GError *gerr = NULL;
+    GDir *dir = g_dir_open (path, 0, &gerr);
+    if (!dir) {
+        if (!g_error_matches (gerr, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            *error = -1;
+        g_clear_error (&gerr);
+        return NULL;
+    }
+    GPtrArray *names = g_ptr_array_new_with_free_func (g_free);
+    const char *name;
+    while ((name = g_dir_read_name (dir)) != NULL)
+        g_ptr_array_add (names, g_strdup (name));
+    g_dir_close (dir);
+    return names;
+}
+
+int
+seaf_remove_store_dir (const char *store_dir)
+{
+    int ret = 0;
+    GPtrArray *top = list_dir_names (store_dir, &ret);
+    if (!top)
+        return ret;
+
+    for (guint i = 0; i < top->len; i++) {
+        char *sub = g_build_filename (store_dir, top->pdata[i], NULL);
+        GPtrArray *files = list_dir_names (sub, &ret);
+        for (guint j = 0; files && j < files->len; j++) {
+            char *file = g_build_filename (sub, files->pdata[j], NULL);
+            if (g_unlink (file) < 0 && errno != ENOENT) {
+                g_warning ("Failed to remove %s: %s.\n", file, strerror (errno));
+                ret = -1;
+            }
+            g_free (file);
+        }
+        if (files)
+            g_ptr_array_free (files, TRUE);
+        if (g_rmdir (sub) < 0 && errno != ENOENT) {
+            g_warning ("Failed to remove %s: %s.\n", sub, strerror (errno));
+            ret = -1;
+        }
+        g_free (sub);
+    }
+    g_ptr_array_free (top, TRUE);
+
+    if (g_rmdir (store_dir) < 0 && errno != ENOENT) {
+        g_warning ("Failed to remove %s: %s.\n", store_dir, strerror (errno));
+        ret = -1;
+    }
+    return ret;
+}

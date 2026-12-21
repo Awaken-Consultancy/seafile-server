@@ -412,4 +412,9 @@ gchar* ccnet_key_file_get_string (GKeyFile *keyf,
 char *
 get_canonical_path (const char *path);
 
+/* Remove a two-level object/block store dir. Returns -1 if anything is
+ * left behind, so callers can retry later. A missing dir is success. */
+int
+seaf_remove_store_dir (const char *store_dir);
+
 #endif

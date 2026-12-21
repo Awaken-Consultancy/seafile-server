@@ -1394,7 +1394,8 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 		}
 
 		tmpDir := filepath.Join(httpTempDir, "cluster-shared")
-		f, err = os.CreateTemp(tmpDir, filename)
+		// The random suffix would push long (250+ byte) names past NAME_MAX.
+		f, err = os.CreateTemp(tmpDir, "upload-")
 		if err != nil {
 			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 		}
@@ -1837,7 +1838,7 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 	var sizes []int64
 	if fsm.rstart >= 0 {
 		for _, filePath := range files {
-			id, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
+			id, size, err := indexBlocks(indexContext(r), repo.StoreID, repo.Version, filePath, nil, cryptKey)
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
 					err := fmt.Errorf("failed to index blocks: %v", err)
@@ -1850,7 +1851,7 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 		}
 	} else {
 		for _, handler := range fsm.fileHeaders {
-			id, size, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, "", handler, cryptKey)
+			id, size, err := indexBlocks(indexContext(r), repo.StoreID, repo.Version, "", handler, cryptKey)
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
 					err := fmt.Errorf("failed to index blocks: %v", err)
@@ -2179,8 +2180,12 @@ func genCommitNeedRetry(repo *repomgr.Repo, base *commitmgr.Commit, commit *comm
 	if gcConflict {
 		return false, err
 	}
-	if err != nil {
+	// Retry only when another writer moved the head; surface real DB errors.
+	if errors.Is(err, errHeadCommitChanged) {
 		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to update branch of repo %s: %w", repoID, err)
 	}
 
 	if commitID != nil {
@@ -2200,6 +2205,8 @@ func genMergeDesc(repo *repomgr.Repo, mergedRoot, p1Root, p2Root string) string 
 
 	return desc
 }
+
+var errHeadCommitChanged = errors.New("head commit id has changed")
 
 func updateBranch(repoID, originRepoID, newCommitID, oldCommitID, secondParentID string, checkGC bool, lastGCID string) (gcConflict bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
@@ -2247,8 +2254,7 @@ func updateBranch(repoID, originRepoID, newCommitID, oldCommitID, secondParentID
 	}
 	if oldCommitID != commitID {
 		trans.Rollback()
-		err := fmt.Errorf("head commit id has changed")
-		return false, err
+		return false, errHeadCommitChanged
 	}
 
 	sqlStr = "UPDATE Branch SET commit_id = ? WHERE name = ? AND repo_id = ?"
@@ -2432,7 +2438,8 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 		var uniqueName string
 		if replaceExisted {
 			for i, entry := range *oldDents {
-				if entry.Name == dent.Name {
+				// Never replace a directory with a file: that drops the whole subtree.
+				if entry.Name == dent.Name && (fsmgr.IsDir(dent.Mode) || !fsmgr.IsDir(entry.Mode)) {
 					replace = true
 					*oldDents = append((*oldDents)[:i], (*oldDents)[i+1:]...)
 					break
@@ -2526,6 +2533,12 @@ func shouldIgnoreFile(fileName string) bool {
 	}
 
 	return false
+}
+
+// indexContext keeps request values but not cancellation: once every byte is
+// received, a client that disconnects during indexing must not lose the upload.
+func indexContext(r *http.Request) context.Context {
+	return context.WithoutCancel(r.Context())
 }
 
 func indexBlocks(ctx context.Context, repoID string, version int, filePath string, handler *multipart.FileHeader, cryptKey *seafileCrypt) (string, int64, error) {
@@ -3325,7 +3338,7 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 	var size int64
 	if fsm.rstart >= 0 {
 		filePath := files[0]
-		id, fileSize, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, filePath, nil, cryptKey)
+		id, fileSize, err := indexBlocks(indexContext(r), repo.StoreID, repo.Version, filePath, nil, cryptKey)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				err := fmt.Errorf("failed to index blocks: %w", err)
@@ -3337,7 +3350,7 @@ func putFile(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user, 
 		size = fileSize
 	} else {
 		handler := fsm.fileHeaders[0]
-		id, fileSize, err := indexBlocks(r.Context(), repo.StoreID, repo.Version, "", handler, cryptKey)
+		id, fileSize, err := indexBlocks(indexContext(r), repo.StoreID, repo.Version, "", handler, cryptKey)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				err := fmt.Errorf("failed to index blocks: %w", err)
@@ -3434,7 +3447,7 @@ func checkFileExists(storeID, rootID, parentDir, fileName string) (bool, error) 
 	var ret bool
 	entries := dir.Entries
 	for _, de := range entries {
-		if de.Name == fileName {
+		if de.Name == fileName && fsmgr.IsRegular(de.Mode) {
 			ret = true
 			break
 		}
