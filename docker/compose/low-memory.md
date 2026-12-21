@@ -134,11 +134,13 @@ Seahub, which writes the exact error. Seahub also handles: folder moves,
 copy with reloaddir, cross-library moves and copies over 100 MiB or with an
 encrypted library, virtual libraries, reloaddir in a tagged subfolder, SeaDoc
 and Excalidraw deletes, devices after a client upgrade and non-English
-download-info. A failed mutation returns 500
-instead of falling back, so Seahub never repeats a write. nginx waits up
-to 60 s for these routes and does not fall back on 504. If Bun itself crashes
-during a write, nginx sees a 502 and Seahub repeats it, which can leave a
-duplicate copy.
+download-info. A failed mutation returns 500.
+
+For the mixed read/write routes, password login and public links, nginx
+hands off to Seahub only on an explicit 418. A gateway error can arrive
+after a committed change. nginx returns that error to the caller without
+replaying the request, even when Bun is down. Check the resulting state
+before retrying. Discovery and dedicated read routes retain gateway fallback.
 
 Token clients can also create plain and client-encrypted libraries, delete
 their own libraries and look up their default library (webapi/repos.ts,
@@ -223,6 +225,7 @@ uses the sibling seafile repository, disposable MariaDB 10.11 and Redis 7
 containers, anonymous volumes and a loopback port. Run from the server root.
 
 ```sh
+python3 tests/docker/check_replay.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_native.py seafile-mc:13.0.32-webapi --idle
 python3 tests/docker/check_writes.py seafile-mc:13.0.32-webapi --benchmark
 python3 tests/docker/check_web_writes.py seafile-mc:13.0.32-webapi
@@ -250,6 +253,35 @@ because rapid writes are coalesced. The test checks single-byte, partial
 and multi-block HTTP ranges and stops Hono to check nginx fallback.
 Sum the three Docker memory readings at each sample. Process PSS values
 are in KiB and may omit processes running under another UID.
+
+## Sustained load
+
+Run the disposable stack on a Docker host with cgroup v2. The default
+two-minute test adds 100,000 synthetic history rows for one file and
+lists a 1,000-file library while two workers upload random 1 MiB files
+and verify every download byte for byte. Each worker has its own library.
+Pass both client paths to add two independent desktop daemon uploads.
+The daemon copies use temporary homes, worktrees and sockets.
+
+```sh
+python3 tests/docker/bench_load.py seafile-mc:13.0.32-webapi
+python3 tests/docker/bench_load.py seafile-mc:13.0.32-webapi --seconds 300 \
+  --daemon ../build/engine/daemon/seaf-daemon --searpc ../build/libsearpc
+```
+
+The report includes operation counts and p95 time per worker. Transfer
+times include download verification and, for desktop uploads, polling
+for sync completion. The maximum sampled sum of memory.current includes
+file cache and can miss brief spikes. Compare runs with the same duration
+and host settings. Docker stats excludes some cache from the earlier
+working set measurements. CI runs the API workload for 60 seconds.
+
+On Docker Desktop arm64 on 2026-12-21, a 120-second run with both
+desktop clients verified 389 API transfers and 71 sync transfers.
+The highest sampled stack charge was 668.6 MiB including cache.
+The 1,000-file listing took 144 ms at p95. History took 1.27 s at p95
+with all 100,000 added revisions on one file. Other disposable test
+stacks were active on the same host, so these timings include contention.
 
 ## On-demand measurements, 2026-12-21
 

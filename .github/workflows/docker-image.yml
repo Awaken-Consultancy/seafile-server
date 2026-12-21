@@ -39,6 +39,22 @@ jobs:
         run: python3 seafile-server/tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork
       - name: Check fixes (Go fileserver)
         run: python3 seafile-server/tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork --go-fileserver
+      - name: Build native image and run Bun tests
+        working-directory: seafile-server
+        run: docker build -t seafile-mc:13.0.32-webapi webapi
+      - name: Verify native handlers and Seahub fallback
+        working-directory: seafile-server
+        timeout-minutes: 40
+        run: |
+          image=seafile-mc:13.0.32-webapi
+          python3 tests/docker/check_native.py "$image" --idle
+          python3 tests/docker/check_auth.py "$image" --idle
+          for suite in replay writes web_writes repos client libraries web history shares links public_links; do
+            python3 "tests/docker/check_${suite}.py" "$image"
+          done
+      - name: Exercise concurrent transfers against indexed history
+        working-directory: seafile-server
+        run: python3 tests/docker/bench_load.py seafile-mc:13.0.32-webapi --seconds 60
       - name: Push
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
