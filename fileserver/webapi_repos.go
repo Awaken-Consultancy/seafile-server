@@ -74,12 +74,7 @@ func webRepos(ctx context.Context, route string, q repoRequest) (any, error) {
 	case "/w/repo-exists":
 		return repo != nil, nil
 	case "/w/repo-create":
-		role, _ := account["role"].(string)
-		allowed, known := q.Roles[role]
-		if !known {
-			allowed = q.Roles["default"]
-		}
-		if !allowed || !validName(q.Name) || repo != nil || (q.Repo != "" && !validKeys(q)) {
+		if !roleAllows(q.Roles, account["role"]) || !validName(q.Name) || repo != nil || (q.Repo != "" && !validKeys(q)) {
 			return nil, errUnsupported
 		}
 		if ctx.Err() != nil {

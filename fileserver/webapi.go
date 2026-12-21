@@ -79,11 +79,20 @@ type webRequest struct {
 
 func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/public", "/public-audit":
+		servePublic(w, r)
+		return
 	case "/w/repo-tokens":
 		webRepoTokens(w, r)
 		return
 	case "/w/repo-create", "/w/repo-delete", "/w/repo-exists":
 		serveWebRepos(w, r)
+		return
+	case "/links", "/link-check":
+		serveWebLinks(w, r)
+		return
+	case "/w/share":
+		serveWebShares(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/w/") {

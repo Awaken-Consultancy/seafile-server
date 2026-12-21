@@ -32,7 +32,7 @@ func webClientRead(route string, q webRequest) (any, error) {
 		out := make([]bool, len(q.Files))
 		for i, file := range q.Files {
 			if path.Clean(file) != file || strings.ContainsRune(file, 0) ||
-				!(strings.Contains(file, "/avatars/") || strings.Contains(file, "/thumbnail/")) {
+				!(strings.Contains(file, "/avatars/") || strings.Contains(file, "/thumbnail/") || strings.Contains(file, "/media/custom/")) {
 				return nil, errUnsupported
 			}
 			_, err := os.Stat(file)

@@ -4,7 +4,7 @@ import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto"
 import { inflateSync } from "node:zlib";
 
 // Written by export_shell.py at Seahub startup. Private: holds SECRET_KEY.
-type Web = {
+export type Web = {
   ready: boolean; secret: string; constance: string;
   sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
   csrf: { header: string; trustedOrigins: string[]; cookieDomain: string | null } | null;
@@ -15,7 +15,7 @@ type Web = {
 export const readWeb = () => Bun.file("/run/seafile-public/web.json").json().catch(() => null) as Promise<Web | null>;
 const env = process.env;
 const ccnet = env.SEAFILE_MYSQL_DB_CCNET_DB_NAME || "ccnet_db";
-const seafile = env.SEAFILE_MYSQL_DB_SEAFILE_DB_NAME || "seafile_db";
+export const seafile = env.SEAFILE_MYSQL_DB_SEAFILE_DB_NAME || "seafile_db";
 
 export function cookies(header: string) {
   // django.http.cookie.parse_cookie: last duplicate wins.
@@ -75,13 +75,21 @@ export async function sessionUser(sql: SQL, c: Context, web: Web) {
 }
 
 // Whether the admin web settings still match the ones exported at Seahub startup.
-export async function sameConstance(sql: SQL, web: Web) {
+export async function sameConstance(sql: SQL, web: Pick<Web, "constance">) {
   const settings = await sql`SELECT constance_key, value FROM constance_config ORDER BY constance_key`;
   const text = settings.map(r => r.constance_key + "\x00" + (r.value ?? "\x02")).join("\x01");
   return createHash("sha256").update(text).digest("hex") === web.constance;
 }
 
+// Like Django's get_token(): renew the CSRF cookie on every rendered page.
+export function setCsrf(c: Context, web: Web, csrf: string) {
+  const expires = new Date(Date.now() + web.csrfAge * 1000).toUTCString();
+  c.header("Set-Cookie", `${web.csrfCookie}=${csrf}` + web.csrfAttributes.replace("{expires}", expires));
+}
+
 const CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+export const newCsrf = () => Array.from({ length: 32 }, () => CHARS[randomInt(CHARS.length)]).join("");
+
 // django.middleware.csrf._mask_cipher_secret
 export function maskCsrf(secret: string) {
   let mask = "", cipher = "";
@@ -150,6 +158,10 @@ export function handheld(agent: string | undefined, accept = "") {
   return mobile || /ipad|tablet/i.test(agent) || (/android/i.test(agent) && !/mobile/i.test(agent));
 }
 
+export const viewport = (agent?: string, accept?: string) => handheld(agent, accept) ?
+  '<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />' :
+  '<meta name="viewport" content="width=device-width, initial-scale=1" />';
+
 // react_fake_view pages without page-specific checks, plus lib_view.
 const SHELL = /^\/(?:|libraries\/|my-libs\/|my-libs\/deleted\/|starred\/|shared-libs\/|groups\/|group\/\d+\/|activities\/(?:all|mine)\/|linked-devices\/|share-admin-(?:libs|folders|share-links|upload-links)\/|library\/[-0-9a-f]{36}\/(?:([^/]+)\/(.*))?)$/;
 
@@ -190,16 +202,12 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
     const name = row.nickname?.trim() || contact.split("@")[0];
     const values: Record<string, string> = {
       csrf: maskCsrf(csrf), name: escapejs(name), contact: escapejs(contact), username: escapejs(user),
-      viewport: handheld(agent, c.req.header("Accept")) ?
-        '<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />' :
-        '<meta name="viewport" content="width=device-width, initial-scale=1" />',
+      viewport: viewport(agent, c.req.header("Accept")),
     };
     // One pass, so a nickname such as "{{contact}}" is not expanded again.
     const html = web.shell[is_staff ? "true" : "false"]
       .replace(/\{\{(csrf|name|contact|username|viewport)\}\}/g, (_, key) => values[key]);
-    // Like Django's get_token(): renew the CSRF cookie on every rendered page.
-    const expires = new Date(Date.now() + web.csrfAge * 1000).toUTCString();
-    c.header("Set-Cookie", `${web.csrfCookie}=${csrf}` + web.csrfAttributes.replace("{expires}", expires));
+    setCsrf(c, web, csrf);
     c.header("Vary", "Cookie, Accept-Language");
     c.header("Content-Language", "en");
     c.header("X-Seafile-Backend", "hono");

@@ -38,11 +38,11 @@ route = """
 route += route.replace("/api2/ping/", "/api2/server-info/").replace(
     'if ($http_authorization != "")', 'if ($http_authorization ~* "^basic")'
 )
-# Transfer links, simple writes and the library list (writes.ts). It must precede
+# Transfer links, simple writes, sharing, shared links and the library list (writes.ts). It must precede
 # the read location: it also matches dir/ and passes GETs through.
 # The long timeout keeps nginx from retrying a slow write in Seahub.
 route += r"""
-    location ~ "^/(api2/(repos|default-repo|repo-tokens)/|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/|file/)?|api/v2\.1/(starred-items/|repos/([0-9a-f-]{36}/((dir|file)/)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
+    location ~ "^/(api2/((repos|default-repo|repo-tokens|shared-links|shared-upload-links)/|beshared-repos/[0-9a-f-]{36}/)|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/(shared_items/)?|file/(shared-link/)?)?|api/v2\.1/(starred-items/|shared-repos/([0-9a-f-]{36}/)?|shared-folders/|shareable-groups/|repo-folder-share-info/|(share|upload)-links/(clean-invalid/|[0-9a-f]+/)?|multi-share-links/(batch/)?|repos/([0-9a-f-]{36}/((dir|file)/|(share|upload)-links/([0-9a-f]+/)?)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
         error_page 418 502 503 = @seahub;
         # A token or a cookie, never both. Hono checks the CSRF token of cookie writes.
         set $credentials "$http_authorization|$http_cookie";
@@ -115,6 +115,25 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
+# Visitors of plain share and upload links (public.ts). The long timeout and the missing 504
+# keep nginx from counting a slow visit twice.
+route += r"""
+    location ~ "^/((f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload)|upload-links/[a-f0-9]+/upload)/)$" {
+        error_page 418 502 503 = @seahub;
+        if ($request_method != GET) { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8094;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
 conf.write_text(source[:start] + route + fallback + "\n\n" + source[start:])
 
 history = Path(
@@ -162,6 +181,15 @@ except Exception:
     pathlib.Path("/run/seafile-public/web.json").unlink(missing_ok=True)
     logging.getLogger(__name__).exception("Web shell unavailable, using Seahub")
 """)
+    out.write("""
+try:
+    from seahub.export_public import export_public
+    export_public()
+except Exception:
+    import logging, pathlib
+    pathlib.Path("/run/seafile-public/public.json").unlink(missing_ok=True)
+    logging.getLogger(__name__).exception("Public link pages unavailable, using Seahub")
+""")
 
 # Create the directory before seafile.sh starts the Go fileserver. Only
 # the file server can create the socket, and only webapi can connect.
@@ -180,7 +208,7 @@ start_script.write_text(
              grp.getgrnam('webapi').gr_gid)
     os.chmod(native_dir, 0o2750)
     # A restarted container keeps /run: drop the exports until Seahub writes the current settings.
-    for stale in ('settings.json', 'web.json'):
+    for stale in ('settings.json', 'web.json', 'public.json'):
         if os.path.exists('/run/seafile-public/' + stale):
             os.remove('/run/seafile-public/' + stale)
 """

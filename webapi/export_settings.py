@@ -13,7 +13,7 @@ from seahub.avatar.util import get_default_avatar_url
 from seahub.utils import FILEEXT_TYPE_MAP, get_service_url
 from seahub.utils.file_types import IMAGE, VIDEO
 from seahub import settings
-from seahub.export_shell import MIDDLEWARE
+from seahub.export_shell import MIDDLEWARE, constance_hash
 from seahub.role_permissions.utils import get_enabled_role_permissions_by_role
 from seahub.utils import HAS_FILE_SEARCH, HAS_FILE_SEASEARCH, is_pro_version
 
@@ -53,14 +53,15 @@ def login_settings(prefix):
     }
 
 
+def receivers(signal):
+    # seahub_settings.repo_created_callback and custom apps add their own.
+    return {f"{r.__module__}.{r.__name__}" for group in signal._live_receivers(None) for r in group}
+
+
 def library_settings():
     """Whether Hono can create and delete libraries with all of Seahub's side effects."""
     from seahub import handlers, signals, utils
     from seahub.role_permissions.settings import ENABLED_ROLE_PERMISSIONS
-
-    def receivers(signal):
-        # seahub_settings.repo_created_callback and custom apps add their own.
-        return {f"{r.__module__}.{r.__name__}" for group in signal._live_receivers(None) for r in group}
 
     database = settings.DATABASES["default"]
     events = utils.SeafEventsSession.kw["bind"].url
@@ -82,6 +83,66 @@ def library_settings():
             "seahub.wiki2.models.remove_wiki",
         },
         "createRoles": {role: bool(p["can_add_repo"]) for role, p in ENABLED_ROLE_PERMISSIONS.items()},
+    }
+
+
+def link_settings():
+    """Rules for managing share and upload links, or None to keep them in Seahub."""
+    from constance import config
+    from django.db.models import signals
+    from seahub.role_permissions.settings import ENABLED_ROLE_PERMISSIONS
+    from seahub.share.models import FileShare, UploadLinkShare
+
+    # Read first: a web setting changed after this no longer matches in Hono.
+    constance = constance_hash()
+    names = ("pre_save", "post_save", "pre_delete", "post_delete")
+    if settings.CLOUD_MODE or any(
+        getattr(signals, name).has_listeners(model) for name in names for model in (FileShare, UploadLinkShare)
+    ):
+        return None
+
+    def limits(kind):
+        return {
+            **{key: int(getattr(settings, f"{kind}_LINK_EXPIRE_DAYS_{key.upper()}")) for key in ("min", "max", "default")},
+            "roles": {
+                role: bool(p[f"can_generate_{kind.lower()}_link"]) for role, p in ENABLED_ROLE_PERMISSIONS.items()
+            },
+        }
+
+    return {
+        "constance": constance,
+        "url": get_service_url().rstrip("/"),
+        "share": limits("SHARE"),
+        "upload": limits("UPLOAD"),
+        "tokenLength": config.SHARE_LINK_TOKEN_LENGTH,
+        "forcePassword": bool(config.SHARE_LINK_FORCE_USE_PASSWORD),
+        "passwordLength": config.SHARE_LINK_PASSWORD_MIN_LENGTH,
+        "passwordStrength": config.SHARE_LINK_PASSWORD_STRENGTH_LEVEL,
+        "maxNumber": settings.SHARE_LINK_MAX_NUMBER,
+    }
+
+
+def share_settings(prefix):
+    """Inputs for sharing libraries and folders in Hono, or None to keep it in Seahub."""
+    from seahub.role_permissions.settings import ENABLED_ROLE_PERMISSIONS
+    from seahub.share import signals
+
+    notifications = {
+        "share_repo_to_user_successful": "add_share_repo_msg_cb",
+        "share_repo_to_group_successful": "add_share_repo_to_group_msg_cb",
+        "change_repo_perm_successful": "add_modify_share_repo_msg_cb",
+        "delete_repo_perm_successful": "add_delete_share_repo_msg_cb",
+    }
+    if settings.CLOUD_MODE or any(
+        receivers(getattr(signals, name)) != {"seahub.notifications.models." + receiver}
+        for name, receiver in notifications.items()
+    ):
+        return None
+    return {
+        "roles": {role: bool(p["can_share_repo"]) for role, p in ENABLED_ROLE_PERMISSIONS.items()},
+        "allGroups": bool(settings.CONSTANCE_CONFIG["ENABLE_SHARE_TO_ALL_GROUPS"][0]),
+        "allGroupsKey": prefix + "ENABLE_SHARE_TO_ALL_GROUPS",
+        "departments": bool(settings.ENABLE_SHARE_TO_DEPARTMENT),
     }
 
 
@@ -157,6 +218,14 @@ def export_settings():
         values["libraries"] = library_settings()
     except Exception:
         logging.getLogger(__name__).exception("Library creation and deletion stay in Seahub")
+    try:
+        values["links"] = link_settings()
+    except Exception:
+        logging.getLogger(__name__).exception("Share and upload links stay in Seahub")
+    try:
+        values["sharing"] = share_settings(prefix)
+    except Exception:
+        logging.getLogger(__name__).exception("Sharing stays in Seahub")
     if hasattr(settings, "DESKTOP_CUSTOM_LOGO"):
         values["logo"] = settings.MEDIA_URL + settings.DESKTOP_CUSTOM_LOGO
     if hasattr(settings, "DESKTOP_CUSTOM_BRAND"):

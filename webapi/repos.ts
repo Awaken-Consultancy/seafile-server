@@ -9,7 +9,7 @@ type Settings = {
   checkOverrides: boolean; encryptedLibraries: boolean; encryptedKey: string; libraryVersion: number;
   libraries?: { create: boolean; delete: boolean; createRoles: Record<string, boolean> };
 };
-type Helpers = {
+export type Helpers = {
   guard: (c: Context, sessions?: boolean) => Promise<{ user: string; settings: unknown }>;
   reply: (c: Context, body: unknown) => Response;
   call: <T>(op: string, user: string, args: object) => Promise<T>;
@@ -30,7 +30,7 @@ async function activity(tx: SQL, op: "create" | "delete", user: string, repo: st
 }
 
 // The library has already changed, so any failure is final, as it is in Seahub.
-const finish = <T>(work: Promise<T>) => work.catch(err => {
+export const finish = <T>(work: Promise<T>) => work.catch(err => {
   console.warn("library changed but its records failed", err.code ?? err.name);
   throw new WriteFailed();
 });

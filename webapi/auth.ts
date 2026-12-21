@@ -61,17 +61,14 @@ export function constanceValue(text: string): number | null {
 const newKey = () => Buffer.from(crypto.getRandomValues(new Uint8Array(20))).toString("hex");
 const ascii = (s: string, max: number) => /^[\x20-\x7e]*$/.test(s) && s.length <= max;
 
-export function authApp(sql: SQL) {
-  const app = new Hono();
+// Seahub's SimpleRateThrottle: a sliding minute per visitor address chain.
+export function throttle(limit: number) {
   const windows = new Map<string, number[]>();
-  const redis = new Map<string, RedisClient>();
-  const env = process.env;
-
-  function throttled(c: Context, ident: string) {
+  return (c: Context, ident: string) => {
     const now = Date.now();
     const times = windows.get(ident) ?? [];
     while (times.length && times[0] <= now - 60000) times.shift();
-    if (times.length >= 60) {
+    if (times.length >= limit) {
       const wait = Math.ceil((times[0] + 60000 - now) / 1000);
       c.header("Retry-After", String(wait));
       return c.json({ detail: `Request was throttled. Expected available in ${wait} second${wait === 1 ? "" : "s"}.` }, 429);
@@ -83,7 +80,15 @@ export function authApp(sql: SQL) {
     times.push(now);
     windows.set(ident, times);
     return null;
-  }
+  };
+}
+// Seahub counts every anonymous view in one 60/minute window.
+export const anonThrottled = throttle(60);
+
+export function authApp(sql: SQL) {
+  const app = new Hono();
+  const redis = new Map<string, RedisClient>();
+  const env = process.env;
 
   app.post("/api2/auth-token/", async c => {
     const fallback = () => c.body(null, 418);
@@ -96,7 +101,7 @@ export function authApp(sql: SQL) {
     if (!login) return fallback();
     const forwarded = header("X-Forwarded-For");
     if (!forwarded) return fallback();
-    const limited = throttled(c, forwarded.replace(/\s/g, ""));
+    const limited = anonThrottled(c, forwarded.replace(/\s/g, ""));
     if (limited) return limited;
 
     const fields = parseFields(header("Content-Type") ?? "", await c.req.text());

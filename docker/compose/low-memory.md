@@ -50,8 +50,9 @@ fallback and wake Gunicorn on every check, so a green health check does
 not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
-This is still a staged migration. Browser login, 2FA, admin, sharing, file
-viewers and editors, and most other web pages still need Django. Keep
+This is still a staged migration. Browser login, 2FA, admin, protected
+public links, thumbnails, text and office viewers, editors, and most other
+web pages still need Django. Keep
 Seahub installed, including its startup and migration scripts.
 
 ## Tradeoffs
@@ -168,6 +169,36 @@ Seahub. Cross-library and background batches, new Office, SeaDoc and
 Excalidraw files, and installations with custom ALLOWED_HOSTS or
 forwarded-host settings stay on Seahub.
 
+Owners manage their share and upload links natively, with a token or a web
+session (webapi/links.ts, fileserver/webapi_links.go): list, create, change,
+delete and clean up, plus the older api2 link calls. Go confirms the account,
+its role and its library permission before Hono changes a row. Another
+user's link always goes to Seahub. Link passwords use Seahub's own reversible
+format and the key in the private web.json. After an admin web setting
+changes, Seahub handles links until it restarts. Links for email addresses,
+libraries administered by someone other than the owner, published libraries
+and all error messages stay on Seahub.
+
+Sharing libraries and folders with users and groups is native too
+(webapi/shares.ts, fileserver/webapi_shares.go): adding, changing and
+removing shares, leaving a share, and the lists of what you share. Every
+target is checked before anything changes. Notifications and permission
+audit events match Seahub. Sync clients lose a share withdrawn this way at
+once. Department libraries, custom permissions, public libraries and user
+search stay on Seahub.
+
+Anonymous visitors of plain links are served by webapi/public.ts and
+fileserver/webapi_public.go. A plain link has no password or user scope and
+has not expired, and the visitor uses English and has no session cookie.
+This covers folder pages, downloads, upload pages, and file pages for images,
+SVG, PDF, video, audio and types without a preview. The link, the web
+settings and the owner's account and permission are read again on every
+request. A visit is counted once: if the counter may have changed, a failure
+is a 500 and Seahub does not repeat it. Thumbnails, zip downloads, text and
+office previews, libraries with file tags and protected links still wake
+Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
+all public links on Seahub.
+
 Hono (webapi/auth.ts, fileserver/webapi_auth.go) also answers password
 login at /api2/auth-token/ when Seahub uses Redis and the anon throttle is
 60/minute. Passwords are checked with the same ccnet RPCs Seahub uses
@@ -197,6 +228,9 @@ python3 tests/docker/check_writes.py seafile-mc:13.0.32-webapi --benchmark
 python3 tests/docker/check_web_writes.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_repos.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_client.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_links.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_shares.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_public_links.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_libraries.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_web.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi

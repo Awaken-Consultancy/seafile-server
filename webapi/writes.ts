@@ -2,8 +2,10 @@ import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { clientWrites } from "./client";
 import { rpc, touchDevice, tokenUser, authorNames, relativeTime, fileSize, renderListing, wantsJson } from "./native";
+import { linkRoutes } from "./links";
 import { reposRoutes } from "./repos";
-import { csrfAllows, readWeb, sameConstance, sessionUser } from "./web";
+import { sharesRoutes } from "./shares";
+import { csrfAllows, readWeb, sameConstance, sessionUser, type Web } from "./web";
 
 // Transfer links and simple writes, with a token or a web session. Go repeats every
 // Seahub permission check and finishes them before mutating anything; any
@@ -16,7 +18,7 @@ export type RepoInfo = {
 };
 type Written = { name: string; dirent: { "obj-id": string; mtime: number; size: number } | null; commit_id?: string };
 
-class Fallback extends Error {}
+export class Fallback extends Error {}
 export class WriteFailed extends Error {}
 export const fallback = (): never => { throw new Fallback(); };
 export const REPO = "/repos/:repo{[0-9a-f-]{36}}/";
@@ -54,7 +56,7 @@ export function query(c: Context, allowed: string[]) {
   return (key: string) => params.get(key);
 }
 
-const isJson = (c: Context) => /^application\/json\s*(;|$)/i.test(c.req.header("Content-Type") ?? "");
+export const isJson = (c: Context) => /^application\/json\s*(;|$)/i.test(c.req.header("Content-Type") ?? "");
 
 export async function form(c: Context, json: boolean) {
   const type = c.req.header("Content-Type") ?? "";
@@ -84,6 +86,15 @@ export function downloadInfo(user: string, info: RepoInfo) {
     repo_version: r.version, head_commit_id: r["head-cmmt-id"], permission: info.raw_perm,
     pwd_hash: r["pwd-hash"] || "", pwd_hash_algo: r["pwd-hash-algo"] || "", pwd_hash_params: r["pwd-hash-params"] || "",
   };
+}
+
+// seahub.views.file can_preview_file and can_edit_file.
+export function fileFlags(web: Web | null, name: string) {
+  if (!web?.fileFlags) return fallback();
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
+  const flags = Object.hasOwn(web.fileFlags, ext) ? web.fileFlags[ext] : [[false, false], [false, false]];
+  return flags ?? fallback();
 }
 
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -343,11 +354,8 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
     if (operation === "create" ? /\.(sdoc|exdraw|xlsx|pptx|docxf?)$/i.test(name) : name === base(p)) fallback();
     // Settled before the write: a unique name keeps its extension.
     const web = await readWeb();
-    if (!web?.fileFlags || !await sameConstance(sql, web)) return fallback();
-    const dot = name.lastIndexOf(".");
-    const ext = dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
-    const flags = Object.hasOwn(web.fileFlags, ext) ? web.fileFlags[ext] : [[false, false], [false, false]];
-    if (!flags) return fallback();
+    const flags = fileFlags(web, name);
+    if (!web || !await sameConstance(sql, web)) return fallback();
     const repo = c.req.param("repo");
     const { name: created, dirent } = await call<Written>(operation, user, { repo, path: p, name, kind: "file" });
     if (!dirent) throw new WriteFailed();
@@ -393,6 +401,8 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   app.delete("/api/v2.1" + REPO + "file/", remove(false, "file"));
 
   reposRoutes(app, sql, { guard, reply, call });
+  linkRoutes(app, sql, { guard, reply });
+  sharesRoutes(app, sql, { guard, reply, call });
   clientWrites(app, sql, guard, call, reply);
   app.get("*", c => next.fetch(c.req.raw));
   app.all("*", fallback);

@@ -203,6 +203,22 @@ type Tree = {
   entries: Array<{ type: string; name: string; parent_dir?: string; starred?: boolean; file_tags?: Tag[]; modifier_email?: string | null; modifier_name?: string; modifier_contact_email?: string }>;
 };
 
+export async function folderTags(sql: SQL, repo: string, dir: string) {
+  const rows = await sql`
+    SELECT m.filename, f.id AS file_tag_id, t.id AS repo_tag_id, t.name AS tag_name, t.color AS tag_color
+    FROM tags_fileuuidmap m JOIN file_tags_filetags f ON f.file_uuid_id=m.uuid
+    JOIN repo_tags_repotags t ON t.id=f.repo_tag_id
+    WHERE m.repo_id_parent_path_md5=MD5(CONCAT(${repo}, ${dir}))
+      AND m.repo_id=${repo} AND t.repo_id=${repo} ORDER BY f.id`;
+  const tags = new Map<string, Tag[]>();
+  for (const {filename, ...tag} of rows) {
+    const list = tags.get(filename) ?? [];
+    list.push(tag as Tag);
+    tags.set(filename, list);
+  }
+  return tags;
+}
+
 async function directory(sql: SQL, user: string, repo: string, query: URLSearchParams, legacy: boolean) {
   const recursive = query.get("recursive") === "1";
   const filter = query.get("t") || "";
@@ -225,18 +241,7 @@ async function directory(sql: SQL, user: string, repo: string, query: URLSearchP
     const stars = await sql`SELECT path FROM base_userstarredfiles
       WHERE email=${user} AND repo_id=${repo} AND org_id=-1 AND LEFT(path, CHAR_LENGTH(${path}))=${path}`;
     const starred = new Set(stars.map(r => r.path.replace(/\/+$/, "")));
-    const rows = await sql`
-      SELECT m.filename, f.id AS file_tag_id, t.id AS repo_tag_id, t.name AS tag_name, t.color AS tag_color
-      FROM tags_fileuuidmap m JOIN file_tags_filetags f ON f.file_uuid_id=m.uuid
-      JOIN repo_tags_repotags t ON t.id=f.repo_tag_id
-      WHERE m.repo_id_parent_path_md5=MD5(CONCAT(${repo}, ${dir ? "/" + dir : "/"}))
-        AND m.repo_id=${repo} AND t.repo_id=${repo} ORDER BY f.id`;
-    const tags = new Map<string, Tag[]>();
-    for (const {filename, ...tag} of rows) {
-      const list = tags.get(filename) ?? [];
-      list.push(tag as Tag);
-      tags.set(filename, list);
-    }
+    const tags = await folderTags(sql, repo, dir ? "/" + dir : "/");
     for (const entry of tree.entries) {
       if (legacy) delete entry.parent_dir;
       if (!legacy || entry.type === "file") entry.starred = starred.has(path + entry.name);

@@ -37,3 +37,8 @@ import { rpc } from "./native";
 if (sql) {
   Bun.serve({ hostname: "127.0.0.1", port: 8097, fetch: webApp(sql, rpc).fetch });
 }
+
+import { publicApp } from "./public";
+if (sql) {
+  Bun.serve({ hostname: "127.0.0.1", port: 8094, fetch: publicApp(sql).fetch });
+}
