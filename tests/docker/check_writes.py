@@ -284,9 +284,9 @@ try:
             denied(token, method, path, form)
         # A library of their own: writable, but neither a way into A nor out of it.
         own = call("POST", "/api2/repos/", {"name": "own"}, token=token)
-        assert own[:2] == (200, "seahub"), own
+        assert own[:2] == (200, "hono"), own
         own = own[4]["repo_id"]
-        # Seahub records the new library in the activity feed.
+        # The activity feed records the new library.
         assert db(f"SELECT COUNT(*) FROM Activity WHERE repo_id='{own}' AND op_type='create' AND obj_type='repo'") == "1"
         assert call("POST", f"/api2/repos/{own}/file/?p=/mine.txt", {"operation": "create"}, token=token)[1] == "hono"
         before = tree(own, token)
@@ -341,7 +341,7 @@ try:
     # Gunicorn stopped: the same operations must not need Django.
     sh("docker", "exec", name, "sh", "-c", 'kill -TERM "$(cat /opt/seafile/pids/seahub.pid)"')
     wait_until("Gunicorn stopped", lambda: sh("docker", "exec", name, "sh", "-c",
-               "pgrep -x gunicorn >/dev/null || echo stopped", check=False) == "stopped", timeout=25, interval=1)
+               "pgrep -f seahub[.]wsgi >/dev/null || echo stopped", check=False) == "stopped", timeout=25, interval=1)
     link = call("GET", f"/api2/repos/{a}/upload-link/")
     assert link[:2] == (200, "hono"), link
     upload(link[4], [("offline.txt", b"offline")])
@@ -373,7 +373,7 @@ try:
     assert result[:2] == (200, "hono") and result[4]["obj_name"] == "o3.txt", result
     names = [d["name"] for d in call("GET", f"/api2/repos/{a}/dir/?p=/o4")[4]]
     assert names == ["deep", "o3.txt"], names
-    assert sh("docker", "exec", name, "sh", "-c", "pgrep -x gunicorn || echo stopped", check=False) == "stopped"
+    assert sh("docker", "exec", name, "sh", "-c", "pgrep -f seahub[.]wsgi || echo stopped", check=False) == "stopped"
     log.info("Gunicorn stopped, all transfer links and writes passed")
 except Exception:
     log.error("\n".join(line for line in s.logs().splitlines() if "native" in line or "Error" in line)[-2000:])

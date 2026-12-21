@@ -21,7 +21,8 @@ export function parseFields(type: string, body: string): Fields | null {
   if (/^application\/x-www-form-urlencoded\s*(;\s*charset="?utf-8"?\s*)?$/i.test(type)) {
     const form = new URLSearchParams(body);
     if (new Set(form.keys()).size !== form.size) return null;
-    for (const [k, v] of form) raw[k] = v;
+    // DRF reads a blank optional form field as missing: seafile-client always sends platform_version="".
+    for (const [k, v] of form) if (v || k === "username" || k === "password") raw[k] = v;
   } else if (/^application\/json\s*(;\s*charset="?utf-8"?\s*)?$/i.test(type)) {
     const value = JSON.parse(body);
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;

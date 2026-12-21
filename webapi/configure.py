@@ -33,18 +33,20 @@ route = """
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
-route += route.replace("/api2/ping/", "/api2/server-info/")
-# Token-authenticated transfer links and simple writes (writes.ts). It must
-# precede the read location: it also matches dir/ and passes GETs through.
+# The desktop client sends its token here. Seahub ignores it for this view and
+# only checks HTTP Basic credentials.
+route += route.replace("/api2/ping/", "/api2/server-info/").replace(
+    'if ($http_authorization != "")', 'if ($http_authorization ~* "^basic")'
+)
+# Transfer links, simple writes and the library list (writes.ts). It must precede
+# the read location: it also matches dir/ and passes GETs through.
 # The long timeout keeps nginx from retrying a slow write in Seahub.
 route += r"""
-    location ~ "^/(api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/|file/)?|api/v2\.1/repos/[0-9a-f-]{36}/dir/)$" {
+    location ~ "^/(api2/(repos|default-repo|repo-tokens)/|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/|file/)?|api/v2\.1/(starred-items/|repos/([0-9a-f-]{36}/((dir|file)/)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
         error_page 418 502 503 = @seahub;
-        # Cookie writes need Seahub's CSRF check. Cookie reads continue to native.ts.
-        set $credentials "$request_method $http_authorization$http_cookie";
-        if ($credentials ~ " $") { return 418; }
-        set $credentials "$request_method $http_cookie";
-        if ($credentials ~ "^(POST|PUT|PATCH|DELETE) .") { return 418; }
+        # A token or a cookie, never both. Hono checks the CSRF token of cookie writes.
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
         client_max_body_size 0;
         proxy_intercept_errors on;
         proxy_set_header Host $http_host;
@@ -57,7 +59,7 @@ route += r"""
     }
 """
 route += r"""
-    location ~ "^/(api2/(auth/ping|account/info|repos)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
+    location ~ "^/(api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         client_max_body_size 0;

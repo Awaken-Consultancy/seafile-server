@@ -2,8 +2,11 @@ import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { readHistory } from "./history";
 import { readWeb, sessionUser } from "./web";
+import { avatar, clientRead } from "./client";
+import { english } from "./writes";
+import { isIPv4, isIPv6 } from "node:net";
 
-type Settings = {
+export type Settings = {
   nativeReads: boolean;
   previewMax: number;
   textExtensions: string[];
@@ -13,6 +16,10 @@ type Settings = {
   encryptedKey: string;
   checkOverrides: boolean;
   viewOrg: boolean;
+  avatars: { root: string; url: string; size: number } | null;
+  groupAvatar: string;
+  thumbnails: string;
+  imageExtensions: string[];
 };
 
 export async function rpc<T>(operation: string, user: string, args: object = {}): Promise<T> {
@@ -26,8 +33,17 @@ export async function rpc<T>(operation: string, user: string, args: object = {})
   return response.json() as Promise<T>;
 }
 
-// Never cache token validity. A v2 device that needs bookkeeping, including
-// a new IP, client upgrade or a wipe, must pass through the original handler.
+// Django's normal form of an address, so storing it matches Seahub's row.
+export function plainIP(ip: string | undefined): ip is string {
+  return !!ip && (isIPv4(ip) || (isIPv6(ip) && !/[.%]/.test(ip) && new URL(`http://[${ip}]/`).hostname === `[${ip}]`));
+}
+
+// The last form is what the web app (axios) sends; DRF answers it with JSON as well.
+export const wantsJson = (c: Context) =>
+  ["*/*", "application/json", "application/json, text/plain, */*"].includes(c.req.header("Accept") || "*/*");
+
+// Never cache token validity. A v2 device with a client upgrade or a wipe must
+// pass through the original handler. touchDevice() records a new IP.
 export async function tokenUser(sql: SQL, c: Context) {
   const match = /^(?:Token|Bearer) ([0-9a-f]{40})$/i.exec(c.req.header("Authorization") ?? "");
   if (!match) return null;
@@ -40,15 +56,27 @@ export async function tokenUser(sql: SQL, c: Context) {
     SELECT user, 1, NULL, NULL, NULL, NULL, NULL FROM api2_token WHERE \`key\`=${key}`;
   if (rows.length !== 1) return null;
   const row = rows[0];
+  let moved = false;
   if (Number(row.generation) === 2) {
     const client = c.req.header("X-Seafile-Client-Version");
     const platform = c.req.header("X-Seafile-Platform-Version");
+    const ip = c.req.header("X-Forwarded-For")?.split(",")[0];
+    if (row.last_login_ip !== ip && !plainIP(ip)) return null;
+    moved = row.last_login_ip !== ip;
     if (row.wiped_at || row.age == null || Number(row.age) < 0 ||
-        row.last_login_ip !== c.req.header("X-Forwarded-For")?.split(",")[0] ||
         (client && client !== row.client_version) ||
         (platform && platform !== row.platform_version)) return null;
   }
-  return { user: row.user as string, refresh: Number(row.age) >= 600 ? key : null };
+  return { user: row.user as string, refresh: moved || Number(row.age) >= 600 ? key : null };
+}
+
+// Record a device's activity like TokenAuthentication. Call it only after the
+// Go service validated the account. Never recreate a deleted or wiped device.
+export async function touchDevice(sql: SQL, c: Context, token: { user: string; refresh: string | null }) {
+  if (!token.refresh) return true;
+  await sql`UPDATE api2_tokenv2 SET last_accessed=UTC_TIMESTAMP(6), last_login_ip=${c.req.header("X-Forwarded-For")!.split(",")[0]}
+    WHERE \`key\`=${token.refresh} AND user=${token.user} AND wiped_at IS NULL`;
+  return (await tokenUser(sql, c))?.user === token.user;
 }
 
 type Quota = { total: number; usage: number; is_staff: boolean };
@@ -66,10 +94,12 @@ async function account(sql: SQL, user: string, settings: Settings) {
     LEFT JOIN profile_profile p ON u.email=p.user
     LEFT JOIN profile_detailedprofile d ON u.email=d.user`;
   const profile = rows[0];
-  if (rows.length !== 1 || Number(profile.custom_avatar)) return null;
+  if (rows.length !== 1) return null;
+  const custom = Number(profile.custom_avatar) ? await avatar(sql, settings, user, user, settings.avatars?.size ?? 0) : null;
+  if (Number(profile.custom_avatar) && !custom) return null;
   const percent = quota.usage / quota.total * 100;
   return {
-    ...quota, email: user, avatar_url: settings.defaultAvatar,
+    ...quota, email: user, avatar_url: custom?.url ?? settings.defaultAvatar,
     name: profile.nickname?.trim() || (profile.contact_email || user).split("@")[0],
     login_id: profile.login_id || "", institution: profile.institution || "",
     contact_email: profile.id == null ? "" : profile.contact_email,
@@ -311,8 +341,7 @@ export function nativeApp(sql: SQL) {
   const windows = new Map<string, number[]>();
   app.get("*", async c => {
     const fallback = () => c.body(null, 418);
-    if (c.req.method !== "GET" ||
-        !["*/*", "application/json"].includes(c.req.header("Accept") || "*/*")) return fallback();
+    if (c.req.method !== "GET" || !wantsJson(c)) return fallback();
     const settings: Settings = await Bun.file("/run/seafile-public/settings.json").json();
     if (!settings.nativeReads) return fallback();
     // Browser session reads: GET needs no CSRF. Token requests with cookies stay on Seahub.
@@ -344,7 +373,7 @@ export function nativeApp(sql: SQL) {
     } else if (url.pathname === "/api2/account/info/") {
       result = await account(sql, user, settings);
     } else if (url.pathname === "/api2/repos/") {
-      if (!(c.req.header("Accept-Language") || "en").split(",").every(t => /^\s*en(?:-[\w-]+)?\s*(?:;|$)/i.test(t))) return fallback();
+      if (!english(c)) return fallback();
       result = await libraries(sql, user, params, settings);
       if (result) c.header("enable_encrypted_library", settings.encryptedLibraries ? "True" : "False");
     } else if (url.pathname.endsWith("/file/detail/")) {
@@ -388,6 +417,8 @@ export function nativeApp(sql: SQL) {
         result = params.get("recursive") === "1" ? { dirent_list: tree.entries } :
           { user_perm: tree.permission, dir_id: tree.oid, dirent_list: tree.entries };
       }
+    } else if (!url.pathname.includes("/repos/")) {
+      result = await clientRead(sql, user, url.pathname, params, settings, !!web);
     } else {
       const repo = /^\/api\/v2\.1\/repos\/([0-9a-f-]{36})\/file\/new_history\/$/.exec(url.pathname)?.[1];
       const path = params.get("path");
@@ -400,16 +431,7 @@ export function nativeApp(sql: SQL) {
       c.header("X-Seafile-History", "hono");
     }
     if (result == null) return fallback();
-    // Only touch the timestamp after the Go service validated the active
-    // account and permissions. Never recreate a deleted or wiped device.
-    if (token.refresh) {
-      await sql`UPDATE api2_tokenv2 SET last_accessed=UTC_TIMESTAMP(6)
-        WHERE \`key\`=${token.refresh} AND user=${user} AND wiped_at IS NULL
-          AND last_accessed <= UTC_TIMESTAMP() - INTERVAL 10 MINUTE`;
-      // A concurrent request may have updated the same device first.
-      const current = await tokenUser(sql, c);
-      if (!current || current.user !== user || current.refresh) return fallback();
-    }
+    if (!await touchDevice(sql, c, token)) return fallback();
     // Last, so that a request falling back to Seahub is not counted twice.
     if (url.pathname === "/api2/repos/") {
       await rpc("login-event", user).catch(() => console.warn("user-login event not published"));

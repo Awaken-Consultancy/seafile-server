@@ -12,3 +12,23 @@ func TestPySplitext(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchNames(t *testing.T) {
+	for _, names := range [][]string{nil, {""}, {"."}, {".."}, {"a/b"}, {"a", "a"}, {"e\u0301"}, {"a\x00"}} {
+		if cleanNames(names) {
+			t.Errorf("accepted %q", names)
+		}
+	}
+	if !cleanNames([]string{"a", "é.txt", "..a", `b\c`}) {
+		t.Error("rejected valid names")
+	}
+	for dst, want := range map[string]bool{"/p/a": true, "/p/a/b": true, "/p/ab": false, "/p": false, "/": false} {
+		if inside(dst, "/p", []string{"x", "a"}) != want {
+			t.Errorf("inside %q", dst)
+		}
+	}
+	taken := map[string]bool{"a.txt": true, "a (1).txt": true}
+	if freeName(taken, "a.txt") != "a (2).txt" || freeName(taken, "b") != "b" {
+		t.Error("freeName")
+	}
+}

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cookies, decodeSession, escapejs, handheld, maskCsrf } from "./web";
+import { cookies, csrfAllows, decodeSession, escapejs, handheld, maskCsrf } from "./web";
 
 // A real Django 5.2 session row and SECRET_KEY from a disposable test container.
 const secret = "i=p0%1gifp9m)^(b_1gnd38y%hg2)h43wp=6@e3i35fa6%2v*m";
@@ -35,4 +35,49 @@ test("escapejs, cookie parsing and user agent classes match Django/Seahub", () =
   expect(handheld("Mozilla/5.0 (Linux; Android 14; Tab)")).toBe(true);
   expect(handheld("Nokia6300/2.0")).toBe(true);
   expect(handheld(undefined)).toBe(false);
+});
+
+test("CSRF check matches Django's CsrfViewMiddleware and refuses anything unclear", () => {
+  const secret = "31FuPnVLfzYi8vRGM5BPNqIJl3HzZ4Fl";
+  const jar = `sessionid=${"a".repeat(32)}; sfcsrftoken=${secret}`;
+  const allows = (headers: Record<string, string>, { site = "http://files.test:8000", form, csrf = {} }:
+      { site?: string; form?: string; csrf?: object | null } = {}) => csrfAllows({
+    csrfCookie: "sfcsrftoken", sessionCookie: "sessionid",
+    csrf: csrf && { header: "X-CSRFTOKEN", cookieDomain: null,
+      trustedOrigins: ["https://good.test", "https://*.wild.test"], ...csrf },
+  } as never, site, name => new Headers({ Cookie: jar, ...headers }).get(name) ?? undefined, form);
+  const token = { "X-CSRFToken": secret };
+  expect(allows(token)).toBe(true);
+  expect(allows({ "X-CSRFToken": maskCsrf(secret) })).toBe(true);
+  expect(allows({ ...token, Cookie: `sessionid=x; sfcsrftoken=${maskCsrf(secret)}` })).toBe(true);
+  expect(allows({}, { form: maskCsrf(secret) })).toBe(true);
+  expect(allows(token, { form: "" })).toBe(true);
+  // A wrong form field wins over a good header.
+  expect(allows(token, { form: maskCsrf("a".repeat(32)) })).toBe(false);
+  for (const bad of ["", secret.slice(1), secret + "a", "b" + secret.slice(1), secret.slice(1) + "-", maskCsrf("a".repeat(32)), secret + ", " + secret]) {
+    expect(allows({ "X-CSRFToken": bad })).toBe(false);
+  }
+  for (const bad of ["a=b", "sessionid=x", `sfcsrftoken=${secret}`, "sessionid=x; sfcsrftoken=", `sessionid=x; sfcsrftoken="${secret}"`,
+    `${jar}; sfcsrftoken=${secret}`, `${jar}; sessionid=x`, `sessionid=x,sfcsrftoken=${secret}`]) {
+    expect(allows({ ...token, Cookie: bad })).toBe(false);
+  }
+  expect(allows(token, { csrf: null })).toBe(false);
+
+  const origins = { "http://files.test:8000": true, "https://good.test": true, "https://a.wild.test": true, "https://wild.test": true,
+    "http://good.test": false, "http://a.wild.test": false, "https://files.test:8000": false, "http://files.test": false,
+    "https://evilwild.test": false, "https://good.test.evil.test": false, "https://good.test:444": false, "null": false,
+    "https://u@a.wild.test": false, "http://files.test:8000, https://evil.test": false, "": false };
+  for (const [Origin, ok] of Object.entries(origins)) expect([Origin, allows({ ...token, Origin })]).toEqual([Origin, ok]);
+
+  // Over HTTPS a request without Origin needs a trusted Referer; a bad Origin is never rescued by one.
+  const site = "https://files.test";
+  const referers = { "https://files.test/library/": true, "https://good.test/x": true, "https://b.wild.test?x": true,
+    "http://files.test/": false, "https://evil.test/": false, "https://files.test.evil.test/": false, "https://files.test:444/": false,
+    "https://evil.test/https://files.test/": false, "https://files.test@evil.test/": false, "files.test": false, "": false };
+  for (const [Referer, ok] of Object.entries(referers)) expect([Referer, allows({ ...token, Referer }, { site })]).toEqual([Referer, ok]);
+  expect(allows(token, { site })).toBe(false);
+  expect(allows({ Referer: site + "/" }, { site })).toBe(false);
+  expect(allows({ ...token, Origin: "https://evil.test", Referer: site + "/" }, { site })).toBe(false);
+  expect(allows({ ...token, Referer: site + "/" }, { site, csrf: { cookieDomain: ".test" } })).toBe(false);
+  expect(allows(token, { site: "http://bad_host" })).toBe(false);
 });

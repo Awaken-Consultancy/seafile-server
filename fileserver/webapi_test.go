@@ -39,3 +39,15 @@ func TestWebLibraries(t *testing.T) {
 		t.Errorf("empty list: got %v %v", out, err)
 	}
 }
+
+func TestWebFilesStaysInAvatarAndThumbnailFolders(t *testing.T) {
+	for _, file := range []string{"/etc/passwd", "/x/avatars/../../etc/passwd", "/x/avatars/a\x00", "relative"} {
+		if out, err := webClientRead("/files", webRequest{Files: []string{file}}); err == nil {
+			t.Errorf("%q: got %v", file, out)
+		}
+	}
+	out, err := webClientRead("/files", webRequest{Files: []string{"/nowhere/avatars/a.png"}})
+	if err != nil || out.([]bool)[0] {
+		t.Errorf("missing file: got %v %v", out, err)
+	}
+}

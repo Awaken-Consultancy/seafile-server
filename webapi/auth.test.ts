@@ -12,6 +12,9 @@ test("parseFields follows DRF CharField or defers", () => {
   expect(parseFields(form, "username=+a%40b.c+&password=%20pw%20&platform=mac"))
     .toEqual({ username: "a@b.c", password: "pw", platform: "mac" });
   expect(parseFields("application/json", '{"username":"a","password":"p","x":1}')).toEqual({ username: "a", password: "p" });
+  expect(parseFields(form, "username=a&password=p&platform_version=")).toEqual({ username: "a", password: "p" });
+  expect(parseFields("application/json", '{"username":"a","password":"p","platform_version":""}')).toBeNull();
+  expect(parseFields(form, "username=&password=p")).toBeNull();
   expect(parseFields(form, "username=a&password=p&username=b")).toBeNull();
   expect(parseFields(form, "username=a&password=+")).toBeNull();
   expect(parseFields(form, "username=a&password=p%1F")).toBeNull();

@@ -1,22 +1,25 @@
 import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
-import { tokenUser, authorNames, relativeTime, fileSize, renderListing } from "./native";
+import { clientWrites } from "./client";
+import { rpc, touchDevice, tokenUser, authorNames, relativeTime, fileSize, renderListing, wantsJson } from "./native";
+import { reposRoutes } from "./repos";
+import { csrfAllows, readWeb, sameConstance, sessionUser } from "./web";
 
-// Token-authenticated transfer links and simple writes. Go repeats every
+// Transfer links and simple writes, with a token or a web session. Go repeats every
 // Seahub permission check and finishes them before mutating anything; any
 // denial, unusual argument or side effect we do not replicate returns 418 so
 // Seahub answers instead.
 type Settings = { nativeReads: boolean; fileServerRoot?: string };
-type RepoInfo = {
+export type RepoInfo = {
   repo: Record<string, any>; raw_perm: string; share_perm: string; owner: string;
   server_size: number; ctime: number; root: string; token?: string;
 };
-type Written = { name: string; dirent: { "obj-id": string; mtime: number } | null; commit_id?: string };
+type Written = { name: string; dirent: { "obj-id": string; mtime: number; size: number } | null; commit_id?: string };
 
 class Fallback extends Error {}
-class WriteFailed extends Error {}
-const fallback = (): never => { throw new Fallback(); };
-const REPO = "/repos/:repo{[0-9a-f-]{36}}/";
+export class WriteFailed extends Error {}
+export const fallback = (): never => { throw new Fallback(); };
+export const REPO = "/repos/:repo{[0-9a-f-]{36}}/";
 
 // Python urllib.parse.quote with safe="/".
 export function pyQuote(s: string) {
@@ -45,21 +48,42 @@ function absolute(c: Context, path: string) {
 }
 
 // Django's QueryDict.get returns the last duplicate; refuse duplicates instead.
-function query(c: Context, allowed: string[]) {
+export function query(c: Context, allowed: string[]) {
   const params = new URL(c.req.url).searchParams;
   if (new Set(params.keys()).size !== params.size || [...params.keys()].some(k => !allowed.includes(k))) fallback();
   return (key: string) => params.get(key);
 }
 
-async function form(c: Context, json: boolean) {
+const isJson = (c: Context) => /^application\/json\s*(;|$)/i.test(c.req.header("Content-Type") ?? "");
+
+export async function form(c: Context, json: boolean) {
   const type = c.req.header("Content-Type") ?? "";
   let data: Record<string, unknown>;
-  if (json && type.startsWith("application/json")) data = await c.req.json();
+  if (json && isJson(c)) data = await c.req.json();
   else if (type.startsWith("application/x-www-form-urlencoded") || type.startsWith("multipart/form-data")) {
     data = await c.req.parseBody({ all: true });
   } else return fallback();
   if (!data || typeof data !== "object" || Object.values(data).some(v => typeof v !== "string")) fallback();
   return (key: string) => data[key] as string | undefined;
+}
+
+// Relative times are only rendered in English.
+export const english = (c: Context) =>
+  (c.req.header("Accept-Language") || "en").split(",").every(t => /^\s*(?:en(?:-[\w-]+)?|\*)\s*(?:;|$)/i.test(t));
+
+// api2 repo_download_info.
+export function downloadInfo(user: string, info: RepoInfo) {
+  const r = info.repo;
+  const enc = r["enc-version"];
+  return {
+    relay_id: "44e8f253849ad910dc142247227c8ece8ec0f971", relay_addr: "127.0.0.1", relay_port: "80",
+    email: user, token: info.token, repo_id: r.id, repo_name: r.name, repo_desc: r.desc,
+    repo_size: r.size, repo_size_formatted: fileSize(r.size), mtime: info.ctime,
+    mtime_relative: relativeTime(info.ctime), encrypted: r.encrypted ? 1 : "", enc_version: enc,
+    salt: enc >= 3 ? r.salt : "", magic: r.encrypted ? r.magic : "", random_key: r["random-key"] || "",
+    repo_version: r.version, head_commit_id: r["head-cmmt-id"], permission: info.raw_perm,
+    pwd_hash: r["pwd-hash"] || "", pwd_hash_algo: r["pwd-hash-algo"] || "", pwd_hash_params: r["pwd-hash-params"] || "",
+  };
 }
 
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -69,15 +93,31 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   // shortcut: per-process window, not shared with native reads or Seahub's cache; share one store if limits must be exact.
   const windows = new Map<string, number[]>();
 
-  async function guard(c: Context<{ Bindings: Bun.Server<unknown> }>) {
-    if (c.req.header("Cookie") || !["*/*", "application/json"].includes(c.req.header("Accept") || "*/*")) fallback();
+  // Mirrors SessionAuthentication: a session is enough to read, a write also needs its CSRF token.
+  async function webSession(c: Context) {
+    const web = await readWeb();
+    const session = web && await sessionUser(sql, c, web);
+    if (!session || c.req.method === "GET") return session;
+    // Django reads the form field before the header, and only for POST.
+    const field = c.req.method === "POST" ? (await c.req.parseBody({ all: true })).csrfmiddlewaretoken : undefined;
+    if (field !== undefined && typeof field !== "string") return null;
+    return csrfAllows(web, absolute(c, ""), name => c.req.header(name), field) ? session : null;
+  }
+
+  async function guard(c: Context<{ Bindings: Bun.Server<unknown> }>, sessions = true) {
+    const cookie = c.req.header("Cookie") !== undefined;
+    if ((cookie && !sessions) || !wantsJson(c)) fallback();
     const settings: Settings = await Bun.file("/run/seafile-public/settings.json").json();
     if (!settings.nativeReads || !settings.fileServerRoot) fallback();
     // Bun drops a request idle for 10s, which nginx sees as 502 and repeats in Seahub.
     c.env.timeout(c.req.raw, 60);
-    const token = await tokenUser(sql, c);
-    // A stale v2 device needs last_accessed bookkeeping, which Seahub does before the view.
-    if (!token || token.refresh) return fallback();
+    const token = await (cookie ? webSession(c) : tokenUser(sql, c));
+    if (!token) return fallback();
+    if (token.refresh) {
+      // Like Seahub, record the device before the view, once Go confirmed the account.
+      await rpc("ping", token.user);
+      if (!await touchDevice(sql, c, token)) return fallback();
+    }
     const now = Date.now();
     const times = windows.get(token.user) ?? [];
     while (times.length && times[0] <= now - 60000) times.shift();
@@ -87,7 +127,7 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
     }
     times.push(now);
     windows.set(token.user, times);
-    return { user: token.user, root: settings.fileServerRoot! };
+    return { user: token.user, root: settings.fileServerRoot!, settings };
   }
 
   function secure(c: Context) {
@@ -117,8 +157,8 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
 
   // api2 UploadLinkView, UpdateLinkView, UploadBlksLinkView.get, UpdateBlksLinkView.get.
   const link = (op: string) => async (c: Context) => {
-    const { user, root } = await guard(c);
     const blks = op.endsWith("-blks-api");
+    const { user, root } = await guard(c, !blks); // the block link views take tokens only
     const get = query(c, blks ? ["p"] : ["p", "from", "replace"]);
     const p = get("p") ?? "/";
     const from = get("from") ?? "api";
@@ -153,24 +193,14 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   const repoInfo = (sync: boolean) => async (c: Context) => {
     const { user } = await guard(c);
     query(c, []);
-    if (sync && !(c.req.header("Accept-Language") || "en").split(",").every(t => /^\s*en(?:-[\w-]+)?\s*(?:;|$)/i.test(t))) fallback();
+    if (sync && !english(c)) fallback();
     const info = await call<RepoInfo>("repo", user, { repo: c.req.param("repo"), path: "/", sync });
     const r = info.repo;
     const modifier = r["last-modifier"];
     if (!Number.isSafeInteger(r.size) || !Number.isSafeInteger(info.server_size) || !Number.isInteger(info.ctime) ||
         typeof modifier !== "string" || !modifier) fallback();
     const enc = r["enc-version"];
-    if (sync) {
-      return reply(c, {
-        relay_id: "44e8f253849ad910dc142247227c8ece8ec0f971", relay_addr: "127.0.0.1", relay_port: "80",
-        email: user, token: info.token, repo_id: r.id, repo_name: r.name, repo_desc: r.desc,
-        repo_size: r.size, repo_size_formatted: fileSize(r.size), mtime: info.ctime,
-        mtime_relative: relativeTime(info.ctime), encrypted: r.encrypted ? 1 : "", enc_version: enc,
-        salt: enc >= 3 ? r.salt : "", magic: r.encrypted ? r.magic : "", random_key: r["random-key"] || "",
-        repo_version: r.version, head_commit_id: r["head-cmmt-id"], permission: info.raw_perm,
-        pwd_hash: r["pwd-hash"] || "", pwd_hash_algo: r["pwd-hash-algo"] || "", pwd_hash_params: r["pwd-hash-params"] || "",
-      });
-    }
+    if (sync) return reply(c, downloadInfo(user, info));
     const author = (await authorNames(sql, [modifier]))(modifier);
     return reply(c, {
       type: "repo", id: r.id, owner: user === info.owner ? "self" : "share", name: r.name, mtime: info.ctime,
@@ -300,7 +330,54 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
     return fallback();
   });
 
-  // api2 DirView/FileView.delete and v2.1 DirView.delete.
+  // v2.1 FileView.post: create and rename.
+  app.post("/api/v2.1" + REPO + "file/", async c => {
+    const { user } = await guard(c);
+    const p = query(c, ["p"])("p") ?? "";
+    if (!p.startsWith("/") || p.endsWith("/")) fallback();
+    const data = await form(c, true);
+    const operation = (data("operation") ?? "").toLowerCase();
+    const name = operation === "rename" ? data("newname") : base(p);
+    if (!["create", "rename"].includes(operation) || !name || [...name].length > 255) return fallback();
+    // Seahub fills new Office files from a template and registers new SeaDoc and Excalidraw files.
+    if (operation === "create" ? /\.(sdoc|exdraw|xlsx|pptx|docxf?)$/i.test(name) : name === base(p)) fallback();
+    // Settled before the write: a unique name keeps its extension.
+    const web = await readWeb();
+    if (!web?.fileFlags || !await sameConstance(sql, web)) return fallback();
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
+    const flags = Object.hasOwn(web.fileFlags, ext) ? web.fileFlags[ext] : [[false, false], [false, false]];
+    if (!flags) return fallback();
+    const repo = c.req.param("repo");
+    const { name: created, dirent } = await call<Written>(operation, user, { repo, path: p, name, kind: "file" });
+    if (!dirent) throw new WriteFailed();
+    const [can_preview, can_edit] = flags[dirent.size > web.previewMax ? 1 : 0];
+    return reply(c, { type: "file", repo_id: repo, parent_dir: dirname(p), obj_name: created, obj_id: dirent["obj-id"],
+      size: dirent.size, mtime: isoTime(dirent.mtime), is_locked: false, can_preview, can_edit });
+  });
+
+  // ReposBatchDeleteItemView, ReposSyncBatchMoveItemView and ReposSyncBatchCopyItemView. The web app
+  // uses the synchronous views inside one library only, so other libraries stay in Seahub.
+  const batch = (op: "delete" | "move" | "copy") => async (c: Context) => {
+    const { user } = await guard(c);
+    query(c, []);
+    if (!isJson(c)) fallback();
+    const data = await c.req.json();
+    const [repo, dir, names, dst] = op === "delete" ? [data?.repo_id, data?.parent_dir, data?.dirents, "/"] :
+      [data?.src_repo_id, data?.src_parent_dir, data?.src_dirents, data?.dst_parent_dir];
+    if (![repo, dir, dst].every(v => typeof v === "string" && v) || (op !== "delete" && data.dst_repo_id !== repo) ||
+        !Array.isArray(names) || !names.length || !names.every(n => typeof n === "string")) fallback();
+    // Seahub also copies the images of a SeaDoc.
+    if (op === "copy" && names.some((n: string) => /\.sdoc$/i.test(n))) fallback();
+    const strip = (p: string) => p.replace(/(.)\/+$/, "$1");
+    const result = await call<{ commit_id: string }>("batch", user, { op, repo, path: strip(dir), dst: strip(dst), names });
+    return reply(c, op === "delete" ? { success: true, commit_id: result.commit_id } : { success: true });
+  };
+  app.delete("/api/v2.1/repos/batch-delete-item/", batch("delete"));
+  app.post("/api/v2.1/repos/sync-batch-move-item/", batch("move"));
+  app.post("/api/v2.1/repos/sync-batch-copy-item/", batch("copy"));
+
+  // api2 and v2.1 DirView.delete and FileView.delete.
   const remove = (legacy: boolean, kind: "dir" | "file") => async (c: Context) => {
     const { user } = await guard(c);
     let p = query(c, ["p"])("p") ?? "";
@@ -313,7 +390,10 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   app.delete("/api2" + REPO + "dir/", remove(true, "dir"));
   app.delete("/api2" + REPO + "file/", remove(true, "file"));
   app.delete("/api/v2.1" + REPO + "dir/", remove(false, "dir"));
+  app.delete("/api/v2.1" + REPO + "file/", remove(false, "file"));
 
+  reposRoutes(app, sql, { guard, reply, call });
+  clientWrites(app, sql, guard, call, reply);
   app.get("*", c => next.fetch(c.req.raw));
   app.all("*", fallback);
   app.onError((err, c) => {

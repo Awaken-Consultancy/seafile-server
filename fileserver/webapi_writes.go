@@ -14,7 +14,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// Token-authenticated transfer links and simple dirent writes for webapi.
+// Transfer links and simple dirent writes for webapi.
 // Every operation repeats Seahub's checks with the caller's identity and
 // returns errUnsupported on any denial, so Seahub renders the exact error.
 // Checks always finish before the first mutation, so a fallback never
@@ -24,6 +24,7 @@ type writeRequest struct {
 	Repo    string
 	Path    string
 	Name    string
+	Names   []string
 	Op      string
 	Kind    string
 	OneTime bool
@@ -42,13 +43,17 @@ func serveWebWrite(w http.ResponseWriter, r *http.Request) {
 	var q writeRequest
 	// 503 (not 400) for malformed or unclean requests: nothing has mutated
 	// yet, so TS must fall back to Seahub instead of failing the write.
-	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&q) != nil ||
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&q) != nil ||
 		q.User == "" || strings.ContainsRune(q.User+q.Path+q.Name+q.Agent+q.Dst, 0) || !utils.IsValidUUID(q.Repo) ||
 		!strings.HasPrefix(q.Path, "/") || path.Clean(q.Path) != q.Path {
 		w.WriteHeader(503)
 		return
 	}
 	out, err := webWrite(r.Context(), r.URL.Path, q)
+	replyWebWrite(w, out, err)
+}
+
+func replyWebWrite(w http.ResponseWriter, out any, err error) {
 	if err != nil {
 		code := 503
 		if errors.Is(err, errWriteFailed) {
@@ -103,25 +108,25 @@ func pySplitext(name string) (string, string) {
 	return name, ""
 }
 
-// uniqueName mirrors seahub.utils.check_filename_with_rename.
-func uniqueName(repo, parent, name string) (string, error) {
+// direntNames mirrors seahub.utils.list_obj_names_in_dir.
+func direntNames(repo, parent string) (map[string]bool, error) {
 	call := rpcclient.Call
 	raw, err := call("seafile_get_commit_list", repo, 0, 1)
 	commits, _ := raw.([]any)
 	if err != nil || len(commits) == 0 {
-		return "", errUnsupported
+		return nil, errUnsupported
 	}
 	head, _ := commits[0].(map[string]any)
 	dir, err := call("seafile_get_dir_id_by_commit_and_path", repo, head["id"], parent)
 	if err != nil || dir == nil {
-		return "", errUnsupported
+		return nil, errUnsupported
 	}
 	names := map[string]bool{}
 	// Page through the immutable head-commit dir snapshot in chunks.
 	for offset := 0; ; offset += 1000 {
 		raw, err := call("seafile_list_dir", repo, dir, offset, 1000)
 		if err != nil {
-			return "", errUnsupported
+			return nil, errUnsupported
 		}
 		items, _ := raw.([]any)
 		for _, item := range items {
@@ -133,12 +138,26 @@ func uniqueName(repo, parent, name string) (string, error) {
 			break
 		}
 	}
+	return names, nil
+}
+
+// freeName mirrors seahub.utils.get_no_duplicate_obj_name.
+func freeName(names map[string]bool, name string) string {
 	base, ext := pySplitext(name)
 	candidate := name
 	for i := 1; names[candidate]; i++ {
 		candidate = base + " (" + strconv.Itoa(i) + ")" + ext
 	}
-	return candidate, nil
+	return candidate
+}
+
+// uniqueName mirrors seahub.utils.check_filename_with_rename.
+func uniqueName(repo, parent, name string) (string, error) {
+	names, err := direntNames(repo, parent)
+	if err != nil {
+		return "", err
+	}
+	return freeName(names, name), nil
 }
 
 func validName(name string) bool {
@@ -163,6 +182,122 @@ func dirent(repo, p string) map[string]any {
 	raw, _ := rpcclient.Call("seafile_get_dirent_by_path", repo, p)
 	d, _ := raw.(map[string]any)
 	return d
+}
+
+// cleanNames rejects a batch that names anything but distinct direct children:
+// the RPCs NFC-normalize names, so another form could reach a different entry.
+func cleanNames(names []string) bool {
+	seen := map[string]bool{}
+	for _, n := range names {
+		if n == "" || n == "." || n == ".." || strings.ContainsAny(n, "/\x00") || !norm.NFC.IsNormalString(n) || seen[n] {
+			return false
+		}
+		seen[n] = true
+	}
+	return len(names) > 0
+}
+
+// inside reports whether dst is one of the named entries of dir or lies below it.
+func inside(dst, dir string, names []string) bool {
+	for _, n := range names {
+		if p := path.Join(dir, n); dst == p || strings.HasPrefix(dst, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// webBatch deletes entries of one folder, or moves or copies them within the
+// library. Every entry is checked before the single RPC, which commits once.
+func webBatch(ctx context.Context, q writeRequest, repo map[string]any) (any, error) {
+	call := rpcclient.Call
+	perm, err := folderPerm(q.Repo, q.Path, q.User)
+	if err != nil || (q.Op != "copy" && perm != "rw") || !cleanNames(q.Names) || !norm.NFC.IsNormalString(q.Path) ||
+		repo["version"] != float64(1) || repo["is-corrupted"] != false {
+		return nil, errUnsupported
+	}
+	if q.Op != "delete" && (!strings.HasPrefix(q.Dst, "/") || path.Clean(q.Dst) != q.Dst || !norm.NFC.IsNormalString(q.Dst) ||
+		(q.Op == "move" && q.Dst == q.Path) || inside(q.Dst, q.Path, q.Names) ||
+		!objectID("seafile_get_dir_id_by_path", q.Repo, q.Dst) || requireRW(q.Repo, q.User, q.Dst) != nil) {
+		return nil, errUnsupported
+	}
+	dir, err := call("seafile_get_dir_id_by_path", q.Repo, q.Path)
+	if err != nil || dir == nil {
+		return nil, errUnsupported
+	}
+	entries := map[string]map[string]any{}
+	for offset := 0; ; offset += 1000 {
+		raw, err := call("list_dir_with_perm", q.Repo, q.Path, dir, q.User, offset, 1000)
+		if err != nil || ctx.Err() != nil {
+			return nil, errUnsupported
+		}
+		items, _ := raw.([]any)
+		for _, item := range items {
+			d, _ := item.(map[string]any)
+			n, _ := d["obj-name"].(string)
+			entries[n] = d
+		}
+		if len(items) < 1000 {
+			break
+		}
+	}
+	var total int64
+	for _, n := range q.Names {
+		d := entries[n]
+		mode, ok := d["mode"].(float64)
+		if !ok || (d["is-locked"] != nil && d["is-locked"] != false) {
+			return nil, errUnsupported
+		}
+		size, isDir := d["size"], int(mode)&0170000 == 0040000
+		if isDir && d["permission"] != "rw" && (q.Op != "copy" || d["permission"] != "r") {
+			return nil, errUnsupported
+		}
+		if q.Op == "copy" {
+			if isDir {
+				if size, err = call("seafile_get_dir_size", repo["store-id"], 1, d["obj-id"]); err != nil {
+					return nil, errUnsupported
+				}
+			}
+			bytes, ok := size.(float64)
+			if !ok || bytes < 0 {
+				return nil, errUnsupported
+			}
+			total += int64(bytes)
+		}
+	}
+	from, _ := json.Marshal(q.Names)
+	method, args := "seafile_del_file", []any{q.Repo, q.Path, string(from), q.User}
+	switch q.Op {
+	case "delete":
+	case "move": // The RPC renames on collision, replace=0.
+		method, args = "seafile_move_file", []any{q.Repo, q.Path, string(from), q.Repo, q.Dst, string(from), 0, q.User, 0, 1}
+	case "copy":
+		quota, err := call("check_quota", q.Repo, total)
+		if err != nil || quota != float64(0) {
+			return nil, errUnsupported
+		}
+		taken, err := direntNames(q.Repo, q.Dst)
+		if err != nil {
+			return nil, errUnsupported
+		}
+		names := make([]string, len(q.Names))
+		for i, n := range q.Names {
+			if names[i] = freeName(taken, n); len(names[i]) > 255 {
+				return nil, errUnsupported
+			}
+		}
+		to, _ := json.Marshal(names)
+		method, args = "seafile_copy_file", []any{q.Repo, q.Path, string(from), q.Repo, q.Dst, string(to), q.User, 0, 1}
+	default:
+		return nil, errUnsupported
+	}
+	if ctx.Err() != nil {
+		return nil, errWriteFailed
+	}
+	if result, err := call(method, args...); err != nil || result == nil || result == float64(-1) {
+		return nil, errWriteFailed
+	}
+	return map[string]any{"commit_id": repo["head-cmmt-id"]}, nil
 }
 
 func webWrite(ctx context.Context, route string, q writeRequest) (any, error) {
@@ -362,6 +497,8 @@ func webWrite(ctx context.Context, route string, q writeRequest) (any, error) {
 			return nil, errWriteFailed
 		}
 		return map[string]any{"name": name, "dirent": nil}, nil
+	case "/w/batch":
+		return webBatch(ctx, q, repo)
 	case "/w/create":
 		if q.Path == "/" || !objectID("seafile_get_dir_id_by_path", q.Repo, parent) ||
 			requireRW(q.Repo, q.User, parent) != nil || !validName(path.Base(q.Path)) {

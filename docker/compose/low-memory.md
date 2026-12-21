@@ -50,8 +50,8 @@ fallback and wake Gunicorn on every check, so a green health check does
 not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
-This is still a staged migration. Session login, 2FA, most of the web UI,
-admin, sharing, library creation and many other writes still need Django. Keep
+This is still a staged migration. Browser login, 2FA, admin, sharing, file
+viewers and editors, and most other web pages still need Django. Keep
 Seahub installed, including its startup and migration scripts.
 
 ## Tradeoffs
@@ -132,13 +132,41 @@ validity. It finishes them before the first mutation. Any denial goes to
 Seahub, which writes the exact error. Seahub also handles: folder moves,
 copy with reloaddir, cross-library moves and copies over 100 MiB or with an
 encrypted library, virtual libraries, reloaddir in a tagged subfolder, SeaDoc
-and Excalidraw deletes, library create and delete (activity rows, role,
-template and metadata settings, share and wiki cleanup), stale v2 devices and
-non-English download-info. A failed mutation returns 500
+and Excalidraw deletes, devices after a client upgrade and non-English
+download-info. A failed mutation returns 500
 instead of falling back, so Seahub never repeats a write. nginx waits up
 to 60 s for these routes and does not fall back on 504. If Bun itself crashes
 during a write, nginx sees a 502 and Seahub repeats it, which can leave a
 duplicate copy.
+
+Token clients can also create plain and client-encrypted libraries, delete
+their own libraries and look up their default library (webapi/repos.ts,
+fileserver/webapi_repos.go). Go repeats the role, name, key and ownership
+checks. Hono then writes the same activity and cleanup rows as Seahub in one
+transaction. If those rows cannot be written the answer is 500, as in Seahub,
+and the request is not repeated. If a delete outlasts 30 seconds its share
+rows can remain. Libraries with a server-side password, templates, automatic
+metadata, a custom repo_created_callback, and wiki or subfolder deletions stay
+on Seahub. Saving the encrypted library option in the web settings keeps
+encrypted creation on Seahub until that database row is removed.
+
+An idle desktop client with an English system language does not wake Seahub
+(webapi/client.ts, fileserver/webapi_client.go). Hono answers its unread
+count, starred items, avatars, groups, account and server info, and mints the
+sync tokens of /api2/repo-tokens/ after Go has checked each library. Avatars
+are native once Seahub has rendered the requested size. Clients in another
+language still wake Seahub every five minutes, because the library list
+contains translated times.
+
+The web app's file operations work with its cookie session under the same
+conditions as cookie reads: upload and update links, folder and file create,
+rename and delete, batch delete, move and copy within one library, starring
+and library deletion. Hono repeats the CSRF check Django REST Framework
+applies, including Origin, Referer over HTTPS and CSRF_TRUSTED_ORIGINS. It
+never rejects a request itself: anything that fails or is unclear goes to
+Seahub. Cross-library and background batches, new Office, SeaDoc and
+Excalidraw files, and installations with custom ALLOWED_HOSTS or
+forwarded-host settings stay on Seahub.
 
 Hono (webapi/auth.ts, fileserver/webapi_auth.go) also answers password
 login at /api2/auth-token/ when Seahub uses Redis and the anon throttle is
@@ -166,6 +194,9 @@ containers, anonymous volumes and a loopback port. Run from the server root.
 ```sh
 python3 tests/docker/check_native.py seafile-mc:13.0.32-webapi --idle
 python3 tests/docker/check_writes.py seafile-mc:13.0.32-webapi --benchmark
+python3 tests/docker/check_web_writes.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_repos.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_client.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_libraries.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_web.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi

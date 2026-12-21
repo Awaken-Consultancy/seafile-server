@@ -86,6 +86,42 @@ def render_shell(staff):
     return html
 
 
+def csrf_rules():
+    """What Hono needs to repeat Django's CSRF check, or None to leave cookie writes to Seahub."""
+    if (
+        settings.USE_X_FORWARDED_HOST
+        or settings.SECURE_PROXY_SSL_HEADER
+        or settings.ALLOWED_HOSTS != ["*"]
+        or not settings.CSRF_HEADER_NAME.startswith("HTTP_")
+    ):
+        return None
+    return {
+        "header": settings.CSRF_HEADER_NAME[5:].replace("_", "-"),
+        "trustedOrigins": list(settings.CSRF_TRUSTED_ORIGINS),
+        "cookieDomain": settings.CSRF_COOKIE_DOMAIN,
+    }
+
+
+def file_flags():
+    """[can_preview, can_edit] by extension, below and above the preview limit; None depends on the library."""
+    from types import SimpleNamespace
+    from seahub.utils import FILEEXT_TYPE_MAP, get_conf_text_ext
+    from seahub.views import file as views
+
+    if views.ENABLE_MULTIPLE_OFFICE_SUITE:
+        return None
+    office = {*views.OFFICE_WEB_APP_FILE_EXTENSION, *views.ONLYOFFICE_FILE_EXTENSION}
+    enabled = views.ENABLE_ONLYOFFICE or views.ENABLE_OFFICE_WEB_APP
+    repo = SimpleNamespace(encrypted=False)
+    return {
+        ext: None if enabled and ext in office else [
+            [bool(can("x." + ext, size, repo)[0]) for can in (views.can_preview_file, views.can_edit_file)]
+            for size in (0, views.FILE_PREVIEW_MAX_SIZE + 1)
+        ]
+        for ext in {*FILEEXT_TYPE_MAP, *get_conf_text_ext(), *office}
+    }
+
+
 def export_shell():
     try:
         write_shell()
@@ -138,6 +174,9 @@ def write_shell():
             )
         ),
         "csrfAge": settings.CSRF_COOKIE_AGE,
+        "csrf": csrf_rules(),
+        "previewMax": settings.FILE_PREVIEW_MAX_SIZE,
+        "fileFlags": file_flags(),
         "officeAgent": ONLYOFFICE_DESKTOP_EDITOR_HTTP_USER_AGENT,
         "thumbnailExtensions": sorted(
             ext for ext, kind in FILEEXT_TYPE_MAP.items()

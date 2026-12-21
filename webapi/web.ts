@@ -7,6 +7,8 @@ import { inflateSync } from "node:zlib";
 type Web = {
   ready: boolean; secret: string; constance: string;
   sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
+  csrf: { header: string; trustedOrigins: string[]; cookieDomain: string | null } | null;
+  previewMax: number; fileFlags: Record<string, [preview: boolean, edit: boolean][] | null> | null;
   officeAgent: string; thumbnailExtensions: string[]; shell: Record<"true" | "false", string> | null;
 };
 
@@ -68,10 +70,15 @@ export async function sessionUser(sql: SQL, c: Context, web: Web) {
   if (!passwd || passwd === "!" || Number(account.role)) return null;
   const md5 = (s: string) => createHash("md5").update(s).digest("hex");
   if (session!.password_session_password_hash_key !== md5(md5(passwd) + web.secret)) return null;
+  if (!await sameConstance(sql, web)) return null;
+  return { user, refresh: null };
+}
+
+// Whether the admin web settings still match the ones exported at Seahub startup.
+export async function sameConstance(sql: SQL, web: Web) {
   const settings = await sql`SELECT constance_key, value FROM constance_config ORDER BY constance_key`;
   const text = settings.map(r => r.constance_key + "\x00" + (r.value ?? "\x02")).join("\x01");
-  if (createHash("sha256").update(text).digest("hex") !== web.constance) return null;
-  return { user, refresh: null };
+  return createHash("sha256").update(text).digest("hex") === web.constance;
 }
 
 const CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -84,6 +91,48 @@ export function maskCsrf(secret: string) {
     cipher += CHARS[(CHARS.indexOf(ch) + m) % CHARS.length];
   }
   return mask + cipher;
+}
+
+// django.middleware.csrf._unmask_cipher_token; a 32 character secret is used as is.
+const unmaskCsrf = (token: string) => token.length === 32 ? token : [...token.slice(32)].map((ch, i) =>
+  CHARS[(CHARS.indexOf(ch) - CHARS.indexOf(token[i]) + CHARS.length) % CHARS.length]).join("");
+
+// django.utils.http.is_same_domain
+const sameDomain = (host: string, pattern: string) => pattern !== "" && (pattern.startsWith(".") ?
+  host.endsWith(pattern.toLowerCase()) || host === pattern.slice(1).toLowerCase() : host === pattern.toLowerCase());
+
+const URL_HOST = /^([a-z]+):\/\/((?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?)(?:[/?#]|$)/;
+const TOKEN = /^(?:[A-Za-z0-9]{32}|[A-Za-z0-9]{64})$/;
+
+// The CSRF check of a session write. DRF marks its views csrf_exempt, so Django's middleware skips
+// them and SessionAuthentication.enforce_csrf runs CsrfViewMiddleware.process_view (5.2) instead.
+// `site` is scheme://host as Django sees it and `formToken` a POST form's csrfmiddlewaretoken.
+// False is not a verdict: Seahub repeats the check, so anything unclear is false as well.
+export function csrfAllows(web: Web, site: string, header: (name: string) => string | undefined, formToken?: string) {
+  const rules = web.csrf;
+  const names = (header("Cookie") ?? "").split(";").map(pair => pair.split("=")[0].trim());
+  // Of two cookies with one name Django reads the last, but the browser may have meant the first.
+  if (!rules || !URL_HOST.test(site) || [web.csrfCookie, web.sessionCookie].some(
+    name => names.filter(n => n === name).length !== 1)) return false;
+  const trusted = rules.trustedOrigins.map(value => {
+    const [, scheme, host] = /^([^:/]+):\/\/([^/?#]*)/.exec(value) ?? ["", "", ""];
+    return { value, scheme, host: host.replace(/^\*+/, "") };
+  });
+  const origin = header("Origin");
+  if (origin !== undefined) {
+    const url = URL_HOST.exec(origin);
+    if (!url || (origin !== site && !trusted.some(t => t.value.includes("*") ?
+      url[1] === t.scheme && sameDomain(url[2], t.host) : origin === t.value))) return false;
+  } else if (site.startsWith("https:")) {
+    const url = URL_HOST.exec(header("Referer") ?? "");
+    // With a cookie domain Django compares Gunicorn's own port, which is not known here.
+    const own = rules.cookieDomain === null ? site.slice(8) : "";
+    if (url?.[1] !== "https" || ![own, ...trusted.map(t => t.host)].some(host => sameDomain(url[2], host))) return false;
+  }
+  const secret = cookies(header("Cookie")!).get(web.csrfCookie)!;
+  const token = formToken || header(rules.header) || "";
+  return TOKEN.test(secret) && TOKEN.test(token) &&
+    timingSafeEqual(Buffer.from(unmaskCsrf(token)), Buffer.from(unmaskCsrf(secret)));
 }
 
 // django.utils.html.escapejs

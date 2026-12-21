@@ -72,9 +72,20 @@ type webRequest struct {
 	Sections  []string
 	Filter    string
 	Recursive bool
+	Email     string
+	Files     []string
+	Items     []webItem
 }
 
 func serveWebAPI(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/w/repo-tokens":
+		webRepoTokens(w, r)
+		return
+	case "/w/repo-create", "/w/repo-delete", "/w/repo-exists":
+		serveWebRepos(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/w/") {
 		serveWebWrite(w, r)
 		return
@@ -84,7 +95,7 @@ func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req webRequest
-	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req) != nil ||
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req) != nil ||
 		req.User == "" || strings.ContainsRune(req.User, 0) {
 		w.WriteHeader(400)
 		return
@@ -187,7 +198,7 @@ func webRead(ctx context.Context, route string, q webRequest) (any, error) {
 		}
 		return call("get_repo_history_limit", q.Repo)
 	}
-	return nil, errUnsupported
+	return webClientRead(route, q)
 }
 
 // Never return an incomplete list: one library Seahub would format

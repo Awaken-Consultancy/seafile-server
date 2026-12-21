@@ -7,8 +7,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from urllib.parse import urlsplit
+from seahub.avatar import settings as avatar
+from seahub.avatar.templatetags.group_avatar_tags import get_default_group_avatar_url
 from seahub.avatar.util import get_default_avatar_url
-from seahub.utils import get_service_url
+from seahub.utils import FILEEXT_TYPE_MAP, get_service_url
+from seahub.utils.file_types import IMAGE, VIDEO
 from seahub import settings
 from seahub.export_shell import MIDDLEWARE
 from seahub.role_permissions.utils import get_enabled_role_permissions_by_role
@@ -50,11 +53,45 @@ def login_settings(prefix):
     }
 
 
+def library_settings():
+    """Whether Hono can create and delete libraries with all of Seahub's side effects."""
+    from seahub import handlers, signals, utils
+    from seahub.role_permissions.settings import ENABLED_ROLE_PERMISSIONS
+
+    def receivers(signal):
+        # seahub_settings.repo_created_callback and custom apps add their own.
+        return {f"{r.__module__}.{r.__name__}" for group in signal._live_receivers(None) for r in group}
+
+    database = settings.DATABASES["default"]
+    events = utils.SeafEventsSession.kw["bind"].url
+    activity = hasattr(handlers, "seafevents_api") and (
+        (events.host, events.port, events.database)
+        == (database["HOST"], int(database["PORT"]), database["NAME"])
+    )
+    return {
+        "create": activity
+        and receivers(signals.repo_created) == {"seahub.handlers.repo_created_cb"}
+        and not (settings.ENABLE_METADATA_MANAGEMENT and settings.ENABLE_METADATA_FOR_NEW_LIBRARY),
+        "delete": activity
+        and receivers(signals.repo_deleted)
+        == {
+            "seahub.handlers.repo_deleted_cb",
+            "seahub.share.models.remove_share_info",
+            "seahub.repo_auto_delete.models.remove_repo_auto_del",
+            "seahub.wiki.models.remove_wiki",
+            "seahub.wiki2.models.remove_wiki",
+        },
+        "createRoles": {role: bool(p["can_add_repo"]) for role, p in ENABLED_ROLE_PERMISSIONS.items()},
+    }
+
+
 def export_settings():
     dest = Path("/run/seafile-public/settings.json")
     flags = ("DISABLE_SYNC_WITH_ANY_FOLDER", "CLIENT_SSO_VIA_LOCAL_BROWSER")
     prefix = getattr(settings, "CONSTANCE_DATABASE_PREFIX", "")
     url = urlsplit(get_service_url())
+    text = [ext.strip() for ext in settings.CONSTANCE_CONFIG["TEXT_PREVIEW_EXT"][0].split(",")]
+    image = (IMAGE, VIDEO) if settings.ENABLE_VIDEO_THUMBNAIL else (IMAGE,)
     values = {
         "nativeReads": (
             not is_pro_version()
@@ -75,14 +112,27 @@ def export_settings():
         ),
         "viewOrg": not settings.CLOUD_MODE
         and get_enabled_role_permissions_by_role()["can_view_org"],
-        "textExtensions": [
-            ext.strip()
-            for ext in settings.CONSTANCE_CONFIG["TEXT_PREVIEW_EXT"][0].split(",")
-        ],
+        "textExtensions": text,
         "textKey": prefix + "TEXT_PREVIEW_EXT",
         "previewMax": settings.FILE_PREVIEW_MAX_SIZE,
         "fileServerRoot": settings.FILE_SERVER_ROOT,
         "defaultAvatar": f"{url.scheme}://{url.netloc}" + get_default_avatar_url(),
+        # None keeps custom avatars in Seahub when the stored file names differ from Hono's.
+        "avatars": {
+            "root": os.path.realpath(os.path.join(settings.MEDIA_ROOT, avatar.AVATAR_STORAGE_DIR)),
+            "url": f"{url.scheme}://{url.netloc}{settings.MEDIA_URL}{avatar.AVATAR_STORAGE_DIR}",
+            "size": avatar.AVATAR_DEFAULT_SIZE,
+        }
+        if not avatar.AVATAR_FILE_STORAGE
+        and settings.STORAGES["default"] == {"BACKEND": "django.core.files.storage.FileSystemStorage"}
+        and settings.MEDIA_URL.endswith("/")
+        and avatar.AVATAR_HASH_USERDIRNAMES
+        and avatar.AVATAR_HASH_FILENAMES
+        and avatar.AVATAR_THUMB_FORMAT.lower() == "png"
+        else None,
+        "groupAvatar": get_default_group_avatar_url(),
+        "thumbnails": os.path.realpath(os.path.join(settings.THUMBNAIL_ROOT, str(settings.THUMBNAIL_DEFAULT_SIZE))),
+        "imageExtensions": [ext for ext, kind in FILEEXT_TYPE_MAP.items() if kind in image and ext not in text],
         "encryptedLibraries": settings.CONSTANCE_CONFIG["ENABLE_ENCRYPTED_LIBRARY"][0],
         "encryptedKey": prefix + "ENABLE_ENCRYPTED_LIBRARY",
         "version": settings.SEAFILE_VERSION,
@@ -103,6 +153,10 @@ def export_settings():
         values["login"] = login_settings(prefix)
     except Exception:
         logging.getLogger(__name__).exception("Password login stays in Seahub")
+    try:
+        values["libraries"] = library_settings()
+    except Exception:
+        logging.getLogger(__name__).exception("Library creation and deletion stay in Seahub")
     if hasattr(settings, "DESKTOP_CUSTOM_LOGO"):
         values["logo"] = settings.MEDIA_URL + settings.DESKTOP_CUSTOM_LOGO
     if hasattr(settings, "DESKTOP_CUSTOM_BRAND"):

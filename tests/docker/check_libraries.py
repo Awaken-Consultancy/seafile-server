@@ -114,7 +114,7 @@ def share(user, repo, permission, to, path="/"):
 
 
 def gunicorn_stopped():
-    return sh("docker", "exec", name, "sh", "-c", "pgrep -x gunicorn >/dev/null || echo stopped", check=False) == "stopped"
+    return sh("docker", "exec", name, "sh", "-c", "pgrep -f seahub[.]wsgi >/dev/null || echo stopped", check=False) == "stopped"
 
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
