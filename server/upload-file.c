@@ -1012,9 +1012,8 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
             goto out;
         }
 
-        temp_file = g_strdup_printf ("%s/cluster-shared/%sXXXXXX",
-                                     seaf->http_server->http_temp_dir,
-                                     file_name);
+        temp_file = g_strdup_printf ("%s/cluster-shared/upload-XXXXXX",
+                                     seaf->http_server->http_temp_dir);
         tmp_fd = g_mkstemp_full (temp_file, O_RDWR, cluster_shared_temp_file_mode);
         if (tmp_fd < 0) {
             seaf_warning ("Failed to create upload temp file: %s.\n", strerror(errno));
@@ -2051,11 +2050,10 @@ static int
 open_temp_file (RecvFSM *fsm)
 {
     GString *temp_file = g_string_new (NULL);
-    char *base_name = get_basename(fsm->file_name);
 
-    g_string_printf (temp_file, "%s/%sXXXXXX",
-                     seaf->http_server->http_temp_dir, base_name);
-    g_free (base_name);
+    /* Not named after the upload: name + suffix can pass the 255 byte limit (#3127). */
+    g_string_printf (temp_file, "%s/upload-XXXXXX",
+                     seaf->http_server->http_temp_dir);
 
     fsm->fd = g_mkstemp (temp_file->str);
     if (fsm->fd < 0) {

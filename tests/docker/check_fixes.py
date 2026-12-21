@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Run the fork's server fixes against a throwaway Seafile server in Docker.
+
+Run it on both images to see that each check tells the bug apart from the fix:
+  python3 tests/docker/check_fixes.py --image seafileltd/seafile-mc:13.0.32   # stock
+  python3 tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork        # this fork
+Add --go-fileserver to test the Go fileserver instead of the default C one.
+Reuses Server/teardown from the sibling seafile repo's tests/disposable/run.py.
+"""
+import argparse
+import json
+import logging
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import uuid
+from pathlib import Path
+
+log = logging.getLogger("check_fixes")
+DATA = "/shared/seafile/seafile-data"
+
+
+def multipart(fields, files):
+    b = uuid.uuid4().hex
+    out = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                   for k, v in fields.items())
+    for name, data in files:
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + data + b"\r\n"
+    return out + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
+
+
+class Checks:
+    def __init__(self, srv):
+        self.srv = srv
+        self.repo = self.new_repo("checks")
+
+    def new_repo(self, name):
+        return self.srv.api("POST", "/api2/repos/", urllib.parse.urlencode({"name": name}).encode())["repo_id"]
+
+    def upload(self, repo, files, **fields):
+        """POST files to an upload link; returns (status, body)."""
+        fields = {"parent_dir": "/", **fields}
+        p = urllib.parse.quote(fields["parent_dir"])
+        link = self.srv.api("GET", f"/api2/repos/{repo}/upload-link/?p={p}")  # a link is bound to one folder
+        body, ctype = multipart(fields, files)
+        try:
+            return 200, self.srv.api("POST", link + "?ret-json=1", body, raw=True, headers={"Content-Type": ctype})
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def names(self, repo, path="/"):
+        r = self.srv.api("GET", f"/api2/repos/{repo}/dir/?p={urllib.parse.quote(path)}")
+        return {d["name"]: d["type"] for d in r}
+
+    def exec(self, *cmd):
+        return subprocess.run(["docker", "exec", f"{self.srv.name}-seafile", *cmd],
+                              capture_output=True, text=True)
+
+    def folder_kept_on_file_replace(self):
+        """#3130: uploading file "docs" with replace=1 must not wipe folder "docs"."""
+        self.srv.api("POST", f"/api2/repos/{self.repo}/dir/?p=/docs", b"operation=mkdir")
+        status, body = self.upload(self.repo, [("inside.txt", b"keep me\n")], parent_dir="/docs")
+        assert status == 200 and "inside.txt" in self.names(self.repo, "/docs"), f"setup upload {status} {body[:200]!r}"
+        status, body = self.upload(self.repo, [("docs", b"a file\n")], replace="1")
+        top = self.names(self.repo)
+        assert top.get("docs") == "dir", f"folder gone, root is {top} (upload {status} {body[:200]!r})"
+        assert "inside.txt" in self.names(self.repo, "/docs"), "folder kept but its content is gone"
+        return f"folder kept with its content, file stored as {sorted(n for n in top if n.startswith('docs'))}"
+
+    def long_name_upload(self):
+        """#3127: a 250 byte file name must upload."""
+        name = "n" * 246 + ".txt"
+        status, body = self.upload(self.repo, [(name, b"long\n")])
+        assert status == 200 and name in self.names(self.repo), f"upload {status}: {body[:200]!r}"
+        return "250 byte name uploaded"
+
+    def copy_respects_quota(self):
+        """#3128: copying inside one library must not go past the quota."""
+        repo = self.new_repo("quota")
+        size = 3 * 1024 * 1024
+        assert self.upload(repo, [("big.bin", os.urandom(size))])[0] == 200
+        def usage():
+            return self.srv.api("GET", "/api2/account/info/")["usage"] >= size
+        deadline = time.time() + 120
+        while not usage():  # repo size is computed in the background
+            assert time.time() < deadline, "usage never caught up"
+            time.sleep(2)
+        email = urllib.parse.quote(self.srv.email)
+        self.srv.api("PUT", f"/api/v2.1/admin/users/{email}/", b"quota_total=5")  # MB, below 2 copies
+        payload = json.dumps({"src_repo_id": repo, "src_parent_dir": "/", "src_dirents": ["big.bin"],
+                              "dst_repo_id": repo, "dst_parent_dir": "/dst"}).encode()
+        self.srv.api("POST", f"/api2/repos/{repo}/dir/?p=/dst", b"operation=mkdir")
+        try:
+            self.srv.api("POST", "/api/v2.1/repos/sync-batch-copy-item/", payload,
+                         headers={"Content-Type": "application/json"})
+            copied = "big.bin" in self.names(repo, "/dst")
+        except urllib.error.HTTPError as e:
+            log.info("copy refused: %s %s", e.code, e.read()[:200])
+            copied = False
+        self.srv.api("PUT", f"/api/v2.1/admin/users/{email}/", b"quota_total=1000000")  # out of the way again
+        assert not copied, "copy went through past the quota"
+        return "copy refused over quota"
+
+    def upload_survives_disconnect(self):
+        """#3140: a fully sent upload must be saved even if the client hangs up."""
+        name, data = "dropped.bin", os.urandom(64 * 1024 * 1024)
+        link = urllib.parse.urlsplit(self.srv.api("GET", f"/api2/repos/{self.repo}/upload-link/"))
+        body, ctype = multipart({"parent_dir": "/"}, [(name, data)])
+        with socket.create_connection((link.hostname, link.port)) as s:
+            s.sendall((f"POST {link.path}?ret-json=1 HTTP/1.1\r\nHost: {link.netloc}\r\n"
+                       f"Content-Type: {ctype}\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+        # closed right after the last byte, before any response
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if name in self.names(self.repo):
+                return "upload saved after client hung up"
+            time.sleep(2)
+        raise AssertionError("upload lost after client hung up")
+
+    def gc_removes_deleted_library(self):
+        """#3092: GC must remove all storage of a deleted library."""
+        repo = self.new_repo("gc")
+        assert self.upload(repo, [(f"f{i}.bin", os.urandom(2048)) for i in range(400)])[0] == 200
+        self.srv.api("DELETE", f"/api2/repos/{repo}/")
+        self.srv.api("DELETE", f"/api/v2.1/admin/trash-libraries/{repo}/")
+        dirs = [f"{DATA}/storage/{k}/{repo}" for k in ("blocks", "fs", "commits")]
+        before = self.exec("sh", "-c", f"find {' '.join(dirs)} -type f | wc -l").stdout.strip()
+        gc = self.exec("sh", "-c", "cd /opt/seafile/seafile-server-latest/seafile && "
+                       f"LD_LIBRARY_PATH=$PWD/lib bin/seafserv-gc -F /opt/seafile/conf -d {DATA} -r")
+        log.info("gc exit %s, tail: %s", gc.returncode, (gc.stdout + gc.stderr)[-400:])
+        left = self.exec("sh", "-c", f"ls -d {' '.join(dirs)} 2>/dev/null").stdout.split()
+        assert int(before) > 400, f"expected stored objects before GC, found {before}"
+        assert gc.returncode == 0 and not left, f"GC exit {gc.returncode}, left {left}"
+        return f"{before} stored objects removed"
+
+    def filehistory_index(self):
+        """Startup adds the FileHistory index the shipped SQL forgets."""
+        r = self.exec("python3", "/scripts/ensure_indexes.py")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0 and "already has an index" in out, out.strip()[-300:]
+        return "FileHistory has an index on repo_id_path_md5"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--image", default="seafile-mc:13.0.32-fork")
+    ap.add_argument("--harness", default=str(Path(__file__).resolve().parents[3] / "seafile/tests/disposable"))
+    ap.add_argument("--go-fileserver", action="store_true")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sys.path.insert(0, a.harness)
+    from run import Server, teardown
+
+    run_id = secrets.token_hex(4)
+    srv = Server(a.image, run_id, "container", {"ENABLE_GO_FILESERVER": "true"} if a.go_fileserver else None)
+    results = {}
+    try:
+        srv.start()
+        checks = Checks(srv)
+        for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
+                     "upload_survives_disconnect", "gc_removes_deleted_library", "filehistory_index"):
+            try:
+                results[name] = ("PASS", getattr(checks, name)())
+            except Exception as e:
+                results[name] = ("FAIL", repr(e))
+            log.info("%s %s: %s", results[name][0], name, results[name][1])
+    except Exception:
+        log.exception("server did not start")
+        log.error("server log tail:\n%s", srv.logs())
+    finally:
+        teardown(run_id)
+    failed = [n for n, (r, _) in results.items() if r != "PASS"]
+    log.info("RESULT on %s (%s fileserver): %d passed, %d failed %s", a.image, "Go" if a.go_fileserver else "C", len(results) - len(failed), len(failed), failed)
+    return 1 if failed or not results else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
