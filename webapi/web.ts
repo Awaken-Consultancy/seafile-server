@@ -1,0 +1,164 @@
+import { Hono, type Context } from "hono";
+import type { SQL } from "bun";
+import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { inflateSync } from "node:zlib";
+
+// Written by export_shell.py at Seahub startup. Private: holds SECRET_KEY.
+type Web = {
+  ready: boolean; secret: string; constance: string;
+  sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
+  officeAgent: string; thumbnailExtensions: string[]; shell: Record<"true" | "false", string> | null;
+};
+
+export const readWeb = () => Bun.file("/run/seafile-public/web.json").json().catch(() => null) as Promise<Web | null>;
+const env = process.env;
+const ccnet = env.SEAFILE_MYSQL_DB_CCNET_DB_NAME || "ccnet_db";
+const seafile = env.SEAFILE_MYSQL_DB_SEAFILE_DB_NAME || "seafile_db";
+
+export function cookies(header: string) {
+  // django.http.cookie.parse_cookie: last duplicate wins.
+  const out = new Map<string, string>();
+  for (const chunk of header.split(";")) {
+    const i = chunk.indexOf("=");
+    const [key, value] = i < 0 ? ["", chunk.trim()] : [chunk.slice(0, i).trim(), chunk.slice(i + 1).trim()];
+    if (key || value) out.set(key, value);
+  }
+  return out;
+}
+
+const b64 = (data: Buffer) => data.toString("base64url");
+
+// django.core.signing.loads(salt="django.contrib.sessions.SessionStore", compress=True)
+export function decodeSession(data: string, secret: string): Record<string, unknown> | null {
+  const sep = data.lastIndexOf(":");
+  const value = data.slice(0, sep);
+  const payload = value.slice(0, value.lastIndexOf(":"));
+  const key = createHash("sha256").update("django.contrib.sessions.SessionStoresigner" + secret).digest();
+  const expected = Buffer.from(b64(createHmac("sha256", key).update(value).digest()));
+  const actual = Buffer.from(data.slice(sep + 1));
+  if (sep < 0 || !payload || actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  const raw = Buffer.from(payload.replace(/^\./, ""), "base64url");
+  const json = JSON.parse((payload.startsWith(".") ? inflateSync(raw) : raw).toString());
+  return json && typeof json === "object" && !Array.isArray(json) ? json : null;
+}
+
+export function englishOnly(c: Context, web: Web) {
+  const lang = cookies(c.req.header("Cookie") ?? "").get(web.languageCookie);
+  if (lang !== undefined) return lang === "en";
+  return (c.req.header("Accept-Language") || "en").split(",").every(t => /^\s*en(?:-[\w-]+)?\s*(?:;|$)/i.test(t));
+}
+
+// Mirror Seahub's middleware chain for a cookie request: session, password hash, flags.
+// Never cache: every request re-reads the session row and the account.
+export async function sessionUser(sql: SQL, c: Context, web: Web) {
+  if (!web.ready || c.req.header("Authorization") || !englishOnly(c, web)) return null;
+  const key = cookies(c.req.header("Cookie") ?? "").get(web.sessionCookie);
+  if (!key || !/^[a-z0-9]{32}$/.test(key)) return null;
+  const rows = await sql`SELECT session_data FROM django_session
+    WHERE session_key=${key} AND expire_date > UTC_TIMESTAMP(6)`;
+  if (rows.length !== 1) return null;
+  const session = decodeSession(rows[0].session_data, web.secret);
+  const user = session?._auth_user_name;
+  if (typeof user !== "string" || session!._auth_user_backend_2 !== "seahub.base.accounts.AuthBackend" ||
+      session!.force_passwd_change || session!.dark_mode) return null;
+  const [account] = await sql`
+    SELECT (SELECT passwd FROM ${sql(ccnet)}.EmailUser WHERE email=${user}) AS passwd,
+      EXISTS(SELECT 1 FROM ${sql(ccnet)}.UserRole WHERE email=${user}) AS role`;
+  const passwd = account.passwd as string | null;
+  if (!passwd || passwd === "!" || Number(account.role)) return null;
+  const md5 = (s: string) => createHash("md5").update(s).digest("hex");
+  if (session!.password_session_password_hash_key !== md5(md5(passwd) + web.secret)) return null;
+  const settings = await sql`SELECT constance_key, value FROM constance_config ORDER BY constance_key`;
+  const text = settings.map(r => r.constance_key + "\x00" + (r.value ?? "\x02")).join("\x01");
+  if (createHash("sha256").update(text).digest("hex") !== web.constance) return null;
+  return { user, refresh: null };
+}
+
+const CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+// django.middleware.csrf._mask_cipher_secret
+export function maskCsrf(secret: string) {
+  let mask = "", cipher = "";
+  for (const ch of secret) {
+    const m = randomInt(CHARS.length);
+    mask += CHARS[m];
+    cipher += CHARS[(CHARS.indexOf(ch) + m) % CHARS.length];
+  }
+  return mask + cipher;
+}
+
+// django.utils.html.escapejs
+export function escapejs(value: string) {
+  return value.replace(/[\\'"<>&=\-;`\u2028\u2029\x00-\x1f]/g,
+    ch => "\\u" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0"));
+}
+
+// seahub.base.middleware.UserAgentMiddleWare
+const prefixes = "w3c |acs-|alav|alca|amoi|audi|avan|benq|bird|blac|blaz|brew|cell|cldc|cmd-|dang|doco|eric|hipt|inno|ipaq|java|jigs|kddi|keji|leno|lg-c|lg-d|lg-g|lge-|maui|maxo|midp|mits|mmef|mobi|mot-|moto|mwbp|nec-|newt|noki|xda|palm|pana|pant|phil|play|port|prox|qwap|sage|sams|sany|sch-|sec-|send|seri|sgh-|shar|sie-|siem|smal|smar|sony|sph-|symb|t-mo|teli|tim-|tosh|tsm-|upg1|upsi|vk-v|voda|wap-|wapa|wapi|wapp|wapr|webc|winw|xda-";
+export function handheld(agent: string | undefined, accept = "") {
+  if (agent === undefined) return false;
+  const mobile = (/up.browser|up.link|mmp|symbian|smartphone|midp|wap|phone|windows ce|pda|mobile|mini|palm|netfront|opera mobi/i.test(agent) && !/ipad/i.test(agent)) ||
+    /application\/vnd\.wap\.xhtml\+xml/i.test(accept) || new RegExp("^(?:" + prefixes + ")", "i").test(agent);
+  return mobile || /ipad|tablet/i.test(agent) || (/android/i.test(agent) && !/mobile/i.test(agent));
+}
+
+// react_fake_view pages without page-specific checks, plus lib_view.
+const SHELL = /^\/(?:|libraries\/|my-libs\/|my-libs\/deleted\/|starred\/|shared-libs\/|groups\/|group\/\d+\/|activities\/(?:all|mine)\/|linked-devices\/|share-admin-(?:libs|folders|share-links|upload-links)\/|library\/[-0-9a-f]{36}\/(?:([^/]+)\/(.*))?)$/;
+
+export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: object) => Promise<T>) {
+  const app = new Hono();
+  app.get("*", async c => {
+    const fallback = () => c.body(null, 418);
+    const raw = new URL(c.req.url).pathname;
+    let path: string;
+    try { path = decodeURIComponent(raw); } catch { return fallback(); }
+    const match = SHELL.exec(path);
+    const web = await readWeb();
+    const agent = c.req.header("User-Agent");
+    if (!match || !web?.shell || agent?.includes(web.officeAgent)) return fallback();
+    const csrf = cookies(c.req.header("Cookie") ?? "").get(web.csrfCookie);
+    if (!csrf || !/^[A-Za-z0-9]{32}$/.test(csrf)) return fallback();
+    const session = await sessionUser(sql, c, web);
+    if (!session) return fallback();
+    const { user } = session;
+    // The Go service rejects inactive or missing accounts.
+    const { is_staff } = await rpc<{ is_staff: boolean }>("account", user);
+    if (match[1] !== undefined) {
+      // normalize_dir_path; Go rejects anything path.Clean would change.
+      const dir = "/" + match[2].replace(/^\/+|\/+$/g, "");
+      await rpc("dir-id", user, { repo: path.slice(9, 45), path: dir });
+    }
+    const [row] = await sql`
+      SELECT p.nickname, p.contact_email,
+        EXISTS(SELECT 1 FROM avatar_avatar WHERE emailuser=${user}) AS avatar,
+        (SELECT GROUP_CONCAT(option_val) FROM options_useroptions WHERE email=${user} AND option_key='user_guide') AS guide,
+        EXISTS(SELECT 1 FROM notifications_notification WHERE \`primary\`=1) AS note,
+        EXISTS(SELECT 1 FROM ${sql(seafile)}.SeafileConf WHERE (cfg_group='library_trash' AND cfg_key='expire_days')
+          OR (cfg_group='fileserver' AND cfg_key='max_upload_size')) AS conf
+      FROM (SELECT ${user} AS email) u LEFT JOIN profile_profile p ON p.user=u.email LIMIT 2`;
+    // A guide-enabled user makes Seahub create the default library.
+    if (Number(row.avatar) || row.guide !== "0" || Number(row.note) || Number(row.conf)) return fallback();
+    const contact = row.contact_email || user;
+    const name = row.nickname?.trim() || contact.split("@")[0];
+    const values: Record<string, string> = {
+      csrf: maskCsrf(csrf), name: escapejs(name), contact: escapejs(contact), username: escapejs(user),
+      viewport: handheld(agent, c.req.header("Accept")) ?
+        '<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />' :
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />',
+    };
+    // One pass, so a nickname such as "{{contact}}" is not expanded again.
+    const html = web.shell[is_staff ? "true" : "false"]
+      .replace(/\{\{(csrf|name|contact|username|viewport)\}\}/g, (_, key) => values[key]);
+    // Like Django's get_token(): renew the CSRF cookie on every rendered page.
+    const expires = new Date(Date.now() + web.csrfAge * 1000).toUTCString();
+    c.header("Set-Cookie", `${web.csrfCookie}=${csrf}` + web.csrfAttributes.replace("{expires}", expires));
+    c.header("Vary", "Cookie, Accept-Language");
+    c.header("Content-Language", "en");
+    c.header("X-Seafile-Backend", "hono");
+    return c.body(html, 200, { "Content-Type": "text/html; charset=utf-8" });
+  });
+  app.onError((err, c) => {
+    console.warn("web shell unavailable", (err as { code?: string }).code ?? err.name);
+    return c.body(null, 418);
+  });
+  return app;
+}

@@ -2,6 +2,7 @@
 package objstore
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -93,10 +94,26 @@ func (b *fsBackend) exists(repoID string, objID string) (bool, error) {
 }
 
 func (b *fsBackend) stat(repoID string, objID string) (int64, error) {
+	if len(objID) <= 2 {
+		return -1, fmt.Errorf("invalid object id %q", objID)
+	}
 	path := path.Join(b.objDir, repoID, objID[:2], objID[2:])
 	fileInfo, err := os.Stat(path)
 	if err != nil {
 		return -1, err
 	}
 	return fileInfo.Size(), nil
+}
+
+func (b *fsBackend) readRange(repoID, objID string, w io.Writer, offset, length int64) error {
+	if len(objID) <= 2 {
+		return fmt.Errorf("invalid object id %q", objID)
+	}
+	fd, err := os.Open(path.Join(b.objDir, repoID, objID[:2], objID[2:]))
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	_, err = io.CopyN(w, io.NewSectionReader(fd, offset, length), length)
+	return err
 }

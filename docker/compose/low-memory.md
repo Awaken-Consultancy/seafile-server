@@ -1,0 +1,247 @@
+# Small server profile
+
+Build the fork from the server repository root. The second build adds Hono
+on Bun. Skip it and use the first image if you need custom ping throttling,
+a non-root site URL or a custom nginx configuration.
+
+```sh
+docker build -f docker/Dockerfile -t seafile-mc:13.0.32-fork .
+docker build -t seafile-mc:13.0.32-webapi webapi
+```
+
+For the bundled Compose stack, keep low-memory.cnf beside the base Compose
+file. Set SEAFILE_IMAGE to the local tag in the existing environment. Check
+the merged configuration before recreating services during a maintenance
+window. Use the same project name, volumes and environment as the installation.
+
+```sh
+cd docker/compose
+docker compose -f seafile-server.yml -f low-memory.yml config --quiet
+docker compose -f seafile-server.yml -f low-memory.yml up -d
+```
+
+The profile changes no persisted Seafile settings. Roll back by removing
+the override, restoring the previous image tag and running the original
+Compose command. Never delete the data volumes. With a custom stack, merge
+the three environment variables and MariaDB config mount into the matching
+services, alongside any existing MariaDB config mount or startup command.
+Add the mount, do not replace the existing one. Keep your existing cache
+provider, startup command, packet size and connection timeout. Check for
+an existing GUNICORN_CMD_ARGS first.
+
+## On-demand Seahub
+
+With the webapi build and the stock loopback Gunicorn configuration you can
+also append `-f on-demand.yml` to both Compose commands above. Use the Go
+file server. Omit the override to return to always-on Gunicorn. Do not
+override the Gunicorn bind address or daemon mode. Set SEAFILE_IMAGE to
+the webapi image tag (for example seafile-mc:13.0.32-webapi): with the
+fork-only image the supervisor is not installed and idle mode stays inert,
+while the health check keeps failing on the missing supervisor.
+
+Seahub boots once to export settings. A small Go process listens on
+127.0.0.1:8000, forwards connections without replay and stops Gunicorn
+after 120 seconds without open connections. SEAHUB_IDLE_SECONDS accepts
+1 through 86400, or 0 to disable. An unsupported request wakes it again.
+The health check probes the supervisor, public ping and file server.
+It does not test login. A separate login or root probe will wake Seahub.
+If Hono is down, the ping probe can still succeed through the Seahub
+fallback and wake Gunicorn on every check, so a green health check does
+not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
+value falls back to running Gunicorn directly.
+
+This is still a staged migration. Session login, 2FA, most of the web UI,
+admin, sharing, library creation and many other writes still need Django. Keep
+Seahub installed, including its startup and migration scripts.
+
+## Tradeoffs
+
+* One preloaded Gunicorn worker keeps the stock four threads. Slow requests
+  can queue, and worker restarts can temporarily affect all requests. Raise
+  the worker count for busier deployments.
+* The 64 MiB Go filesystem cache setting caps the existing fs_cache_limit
+  estimate. Seafile uses a quarter of this value as the object cost budget.
+  Smaller caches may cause more reads during large syncs.
+* The 32 MiB InnoDB buffer pool trades database cache capacity for memory.
+  Check read latency and buffer pool misses with real history and library
+  sizes. Remove the database override independently if necessary.
+* This is a working set target. There is no hard memory limit. Migrations,
+  cache growth, concurrent uploads and garbage collection can exceed it.
+
+## TypeScript migration
+
+The optional image runs Hono on Bun under a dedicated webapi account.
+nginx sends anonymous JSON GETs for /api2/ping/ and /api2/server-info/
+to loopback. Server discovery reads the public settings exported at WSGI
+startup and checks web-admin overrides in one database read.
+
+For English UTC CE with local accounts and stock throttling, Hono also
+handles supported JSON GETs with a token and no cookies. These include
+authenticated ping, account info, the library list, file and directory
+metadata, directory listings (including recursive traversal on both API
+versions) and indexed new_history. The Go file server validates active
+accounts and permissions via a restricted Unix socket. Directory walks
+use server-provided child IDs. Author profiles are fetched in one batch.
+Requests exceeding 50,000 visited entries, 128 levels or 1,000 authors
+fall back to Seahub, as do changed device metadata, unsupported options
+and service failures.
+
+The library list covers owned, shared, group and public libraries with any
+type filter. Go reads each section as the caller, so a revoked share or a
+removed group member disappears from the next response. One library with a
+permission other than r or rw, a department owner or a corrupted state
+sends the whole request to Seahub, so clients never get a partial list.
+Public libraries also go to Seahub for users with a non-default role.
+
+Native handling needs TIME_ZONE UTC or Etc/UTC (the default) and the stock
+middleware list. ENABLE_LIMIT_IPADDRESS turns it off, except for anonymous
+ping and server discovery. The exported settings are deleted when the
+container starts, so Hono waits for Seahub to write current ones.
+
+For session-based new_history requests, Seahub checks permissions, file
+existence and retention before calling Hono over a private Unix socket.
+Hono follows the file UUID through renames within the library and fetches
+the total, page, profile fields and primary avatar flags in one statement.
+Startup adds an index on avatar_avatar(emailuser, primary) if needed.
+Seahub still resolves custom avatars and non-UTC timestamps. Requests
+over 200 rows, unsupported pagination and service failures use the old
+handler. The commit-based history endpoint stays on Seahub.
+
+The Hono process inherits the existing application database credentials
+and uses a pool of up to four connections. It receives neither the root
+password nor the JWT key. Use the standard single-instance CE database
+configuration with matching container environment and persisted settings.
+Hono rechecks device tokens on each request and updates only last_accessed
+for an active device at ten-minute intervals. The account has the same database
+privileges as Seafile. The ping throttle is a separate 3,000 requests per
+minute window per nginx remote address. It resets on restart and does not
+inherit custom throttles or whitelists. Clients behind a proxy can share a
+bucket. Authenticated native requests use a separate per-user 3,000/minute
+window. Its counts are independent of Seahub, so clients using both can
+exceed a single shared limit.
+
+Under the same conditions Hono (webapi/writes.ts, fileserver/webapi_writes.go)
+mints file server tokens for api2 upload, update and block links and for
+download links (with the audit event). It also answers download-info (sync
+token included) and repo info. It handles api2 and v2.1 mkdir, rename and
+delete for folders, api2 file create, rename, delete, move and copy, and api2
+library rename. api2 reloaddir and create_parents are supported.
+These calls make no Seahub database writes. Go repeats Seahub's checks:
+folder permission with read-only repo status, quota, owner and name
+validity. It finishes them before the first mutation. Any denial goes to
+Seahub, which writes the exact error. Seahub also handles: folder moves,
+copy with reloaddir, cross-library moves and copies over 100 MiB or with an
+encrypted library, virtual libraries, reloaddir in a tagged subfolder, SeaDoc
+and Excalidraw deletes, library create and delete (activity rows, role,
+template and metadata settings, share and wiki cleanup), stale v2 devices and
+non-English download-info. A failed mutation returns 500
+instead of falling back, so Seahub never repeats a write. nginx waits up
+to 60 s for these routes and does not fall back on 504. If Bun itself crashes
+during a write, nginx sees a 502 and Seahub repeats it, which can leave a
+duplicate copy.
+
+Hono (webapi/auth.ts, fileserver/webapi_auth.go) also answers password
+login at /api2/auth-token/ when Seahub uses Redis and the anon throttle is
+60/minute. Passwords are checked with the same ccnet RPCs Seahub uses
+(get_emailuser_with_import, validate_emailuser). Login id and contact email
+mapping, the disabled-account error, v1 tokens and v2 device tokens (reuse,
+update, wipe) match Seahub. Failed attempts increment Seahub's own Redis
+counter (:1:UserLoginAttempt_...). LOGIN_ATTEMPT_LIMIT,
+FREEZE_USER_ON_LOGIN_FAILED and ENABLE_TWO_FACTOR_AUTH come from the settings
+file or the admin web settings rows. Seahub still handles: the attempt
+that would freeze an account (it emails admins), users with a 2FA device
+while 2FA is on, any OTP, S2FA or trust-device header, cookies, multipart
+bodies, partial or invalid device fields, unknown platforms, non-default
+roles, a login string that matches one account while mapping to another,
+and DRF field errors. The anon throttle window lives in Hono's memory per
+X-Forwarded-For chain, like the read throttle above. It is not shared with
+Seahub.
+
+## Reproduce
+
+Keep the old fork image tagged separately as seafile-mc:before. The harness
+uses the sibling seafile repository, disposable MariaDB 10.11 and Redis 7
+containers, anonymous volumes and a loopback port. Run from the server root.
+
+```sh
+python3 tests/docker/check_native.py seafile-mc:13.0.32-webapi --idle
+python3 tests/docker/check_writes.py seafile-mc:13.0.32-webapi --benchmark
+python3 tests/docker/check_libraries.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_web.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_auth.py seafile-mc:13.0.32-webapi --idle
+python3 tests/docker/bench_memory.py seafile-mc:before
+python3 tests/docker/bench_memory.py seafile-mc:13.0.32-webapi --low-memory --webapi
+```
+
+The native test compares token responses against cookie-forced Seahub,
+then repeats the reads with Gunicorn stopped. It uses five seconds of idle
+time and exercises concurrent cold requests, password login, a second
+user, remote wipe, disabled accounts and token revocation.
+
+In the memory harness each endpoint gets 40 requests at each concurrency. The history fixture
+uses 20 revisions by one author and duplicates event rows in the test DB
+because rapid writes are coalesced. The test checks single-byte, partial
+and multi-block HTTP ranges and stops Hono to check nginx fallback.
+Sum the three Docker memory readings at each sample. Process PSS values
+are in KiB and may omit processes running under another UID.
+
+## On-demand measurements, 2026-12-21
+
+On Docker Desktop arm64 with disposable MariaDB and Redis, the three
+containers totaled 251–257 MiB with Gunicorn stopped after a small fixture.
+Four simultaneous cold login pages completed in 0.77–0.89 seconds.
+These are idle snapshots with a small database. Active web sessions,
+large listings and concurrent transfers can use substantially more.
+
+One 20,000-file recursive listing took 18.45 seconds through Seahub and
+0.23 seconds through Hono and Go. Parsed JSON matched. The client sync
+run took 13.4 seconds including verification, so the listing improvement
+affects the benchmark timer as well as the API. This does not measure
+upload throughput in isolation. In a separate 20-author history run,
+the native median was 2.46 ms versus 9.87 ms through Seahub.
+
+## Indexed history comparison, 2026-12-21
+
+The disposable history test compares the same database and worker with
+Hono running and stopped. With 20 synthetic authors and 40 warm requests
+per handler, the median fell from 10.41 to 5.45 ms and p95 from 11.88
+to 6.74 ms. MariaDB logged three reads of the history, profile or avatar
+tables for the warm Seahub request and one for Hono. These counts exclude
+authentication, permissions and unrelated tables. The fixture includes a
+custom nickname and contact email and uses default avatars. This test
+compares whole handlers, so it cannot isolate batching from the runtime
+and ORM changes.
+
+The final low-memory image measured 466.5 MiB after the API workload and
+462.8 MiB after range transfers across Seafile, MariaDB and Redis. A prior
+build measured 566.9 MiB after the API workload. The difference was not
+isolated. These snapshots do not guarantee a sub-500 MiB peak.
+
+## Earlier local measurements before the history port, 2026-12-21
+
+Docker Desktop on arm64, loopback HTTP, fresh CE 13.0.32 fork, Go file
+server, one test user. The test image layered the rebuilt Linux Go binary
+and Seahub patch onto the local fork, then built the optional web API.
+The paired runs below compare the whole change set, including the profile.
+These are warm snapshots and medians, not peak usage or production estimates.
+
+| Metric | Existing fork | Low memory + Hono |
+|---|---:|---:|
+| Seafile after API workload | 797.1 MiB | 362.8 MiB |
+| MariaDB | 140.8 MiB | 81.2 MiB |
+| Redis | 9.9 MiB | 9.7 MiB |
+| Total | 947.8 MiB | 453.7 MiB |
+| Total after range workload | 995.3 MiB | 452.6 MiB |
+| Anonymous ping | 2.59 ms | 0.67 ms |
+| File history, 20 commits | 10.47 ms | 6.07 ms |
+| Indexed history, 20 synthetic rows | 9.93 ms | 5.69 ms |
+| Library list | 5.11 ms | 4.93 ms |
+| File detail | 7.40 ms | 7.22 ms |
+| Login page | 10.06 ms | 8.55 ms |
+| Login page, four concurrent requests | 16.07 ms | 28.31 ms |
+| File detail, four concurrent requests | 13.09 ms | 19.45 ms |
+
+A separate tuned run used 453.2 MiB after the API workload. Earlier trials
+on the same machine had much higher and more variable latency. Recheck
+against a representative database and real concurrency before deployment.

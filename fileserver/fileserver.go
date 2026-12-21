@@ -269,6 +269,7 @@ func main() {
 	share.Init(ccnetDB, seafileDB, option.GroupTableName, option.CloudMode)
 
 	rpcClientInit()
+	startWebAPI()
 
 	fileopInit()
 

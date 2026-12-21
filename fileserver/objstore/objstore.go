@@ -18,6 +18,7 @@ type ObjectStore struct {
 type storageBackend interface {
 	// Read an object from backend and write the contents into w.
 	read(repoID string, objID string, w io.Writer) (err error)
+	readRange(repoID, objID string, w io.Writer, offset, length int64) error
 	// Write the contents from r to the object.
 	write(repoID string, objID string, r io.Reader, sync bool) (err error)
 	// exists checks whether an object exists.
@@ -53,4 +54,9 @@ func (s *ObjectStore) Exists(repoID string, objID string) (res bool, err error) 
 // Stat calculates object size.
 func (s *ObjectStore) Stat(repoID string, objID string) (res int64, err error) {
 	return s.backend.stat(repoID, objID)
+}
+
+// ReadRange streams exactly length bytes starting at offset.
+func (s *ObjectStore) ReadRange(repoID, objID string, w io.Writer, offset, length int64) error {
+	return s.backend.readRange(repoID, objID, w, offset, length)
 }

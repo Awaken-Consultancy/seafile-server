@@ -1,0 +1,39 @@
+import { createApp } from "./app";
+import { readServerInfo } from "./server-info";
+import { SQL } from "bun";
+import { historyApp } from "./history";
+
+const env = process.env;
+const sql = env.SEAFILE_MYSQL_DB_PASSWORD ? new SQL({
+    adapter: "mysql",
+    hostname: env.SEAFILE_MYSQL_DB_HOST || "db",
+    port: Number(env.SEAFILE_MYSQL_DB_PORT || 3306),
+    username: env.SEAFILE_MYSQL_DB_USER || "seafile",
+    password: env.SEAFILE_MYSQL_DB_PASSWORD,
+    database: env.SEAFILE_MYSQL_DB_SEAHUB_DB_NAME || "seahub_db",
+    max: 4, idleTimeout: 30, connectionTimeout: 2,
+  }) : null;
+
+const app = createApp(3000, Date.now, sql ? () => readServerInfo(sql) : undefined);
+Bun.serve({ hostname: "127.0.0.1", port: 8099, fetch: app.fetch });
+
+if (sql) {
+  Bun.serve({ unix: "/run/seafile-webapi/history.sock", fetch: historyApp(sql).fetch });
+}
+
+import { nativeApp } from "./native";
+import { writesApp } from "./writes";
+if (sql) {
+  Bun.serve({ hostname: "127.0.0.1", port: 8098, fetch: writesApp(sql, nativeApp(sql)).fetch });
+}
+
+import { authApp } from "./auth";
+if (sql) {
+  Bun.serve({ hostname: "127.0.0.1", port: 8095, fetch: authApp(sql).fetch });
+}
+
+import { webApp } from "./web";
+import { rpc } from "./native";
+if (sql) {
+  Bun.serve({ hostname: "127.0.0.1", port: 8097, fetch: webApp(sql, rpc).fetch });
+}

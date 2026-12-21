@@ -1,0 +1,8 @@
+[mysqld]
+innodb-buffer-pool-size=32M
+key-buffer-size=4M
+aria-pagecache-buffer-size=8M
+table-open-cache=400
+performance-schema=OFF
+innodb-log-buffer-size=2M
+query-cache-size=0

@@ -156,6 +156,17 @@ func LoadFileServerOptions(centralDir string) {
 		}
 	}
 
+	// Allow small containers to cap the configured cache without rewriting seafile.conf.
+	// Apply the same 4:1 physical memory estimate as fs_cache_limit.
+	if raw := os.Getenv("SEAFILE_GO_FS_CACHE_MAX_MB"); raw != "" {
+		mb, err := strconv.ParseUint(raw, 10, 31)
+		if err != nil || mb == 0 {
+			log.Warn("Ignoring invalid SEAFILE_GO_FS_CACHE_MAX_MB")
+		} else {
+			FsCacheLimit = min(FsCacheLimit, (int64(mb)<<20)/4)
+		}
+	}
+
 	loadCacheOptionFromEnv()
 
 	GroupTableName = os.Getenv("SEAFILE_MYSQL_DB_GROUP_TABLE_NAME")

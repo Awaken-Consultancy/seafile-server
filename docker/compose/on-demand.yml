@@ -1,0 +1,12 @@
+# Requires the optional webapi image and the standard loopback Seahub configuration.
+services:
+  seafile:
+    environment:
+      SEAHUB_IDLE_SECONDS: "120"
+    healthcheck:
+      # Probing / would start Gunicorn on every check.
+      test: ["CMD-SHELL", "pgrep -x seahub-idle >/dev/null && curl -fsS http://localhost/api2/ping/ && curl -fsS http://localhost/seafhttp/protocol-version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s

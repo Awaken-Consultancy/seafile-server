@@ -262,7 +262,9 @@ var fsCache *ristretto.Cache
 func Init(seafileConfPath string, seafileDataDir string, fsCacheLimit int64) {
 	store = objstore.New(seafileConfPath, seafileDataDir, "fs")
 	fsCache, _ = ristretto.NewCache(&ristretto.Config{
-		NumCounters: 1e7,          // number of keys to track frequency of (10M).
+		// Scale frequency tracking with the cost budget. Preserve the original
+		// 10M counters at the default 1 GiB and above.
+		NumCounters: max(1024, min(fsCacheLimit, 1<<30)*10_000_000/(1<<30)),
 		MaxCost:     fsCacheLimit, // maximum cost of cache.
 		BufferItems: 64,           // number of keys per Get buffer.
 		Cost:        calCost,

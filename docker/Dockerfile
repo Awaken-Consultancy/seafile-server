@@ -22,12 +22,16 @@ WORKDIR /src
 RUN ./autogen.sh && ./configure --prefix=/usr --disable-fuse --disable-python \
     && make -j"$(nproc)" -C lib && make -j"$(nproc)" -C common && make -j"$(nproc)" -C server
 RUN cd fileserver && CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /out/fileserver .
+RUN cd fileserver && CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /out/seahub-idle ./cmd/seahub-idle
 
 FROM ${BASE}
 ARG BIN=/opt/seafile/seafile-server-13.0.32/seafile/bin
 COPY --from=c /out/fileserver ${BIN}/fileserver
+COPY --from=c /out/seahub-idle /opt/webapi/seahub-idle
 COPY --from=c /src/server/seaf-server ${BIN}/seaf-server
 COPY --from=c /src/server/gc/seafserv-gc ${BIN}/seafserv-gc
 COPY docker/scripts/ensure_indexes.py /scripts/ensure_indexes.py
 COPY docker/scripts/patch_image.py /tmp/patch_image.py
-RUN python3 /tmp/patch_image.py && rm /tmp/patch_image.py
+RUN python3 /tmp/patch_image.py && bash -n /scripts/enterpoint.sh && rm /tmp/patch_image.py
+COPY docker/scripts/patch_seahub.py /tmp/patch_seahub.py
+RUN python3 /tmp/patch_seahub.py /opt/seafile/seafile-server-13.0.32/seahub/seahub && rm /tmp/patch_seahub.py

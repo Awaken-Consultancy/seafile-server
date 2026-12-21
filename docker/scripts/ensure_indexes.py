@@ -15,7 +15,11 @@ import pymysql
 log = logging.getLogger("ensure_indexes")
 
 # (table, index name, columns). Skipped when any index already starts with columns[0].
-INDEXES = [("FileHistory", "ix_FileHistory_repo_path_ts", ("repo_id_path_md5", "timestamp"))]
+INDEXES = [
+    ("FileHistory", "ix_FileHistory_repo_path_ts", ("repo_id_path_md5", "timestamp")),
+    # Both the batched history query and Seahub check primary avatars by email.
+    ("avatar_avatar", "ix_avatar_email_primary", ("emailuser", "primary")),
+]
 
 
 def main():

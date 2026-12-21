@@ -1,0 +1,198 @@
+"""Route public discovery requests to Hono. Fall back to the original Seahub proxy."""
+
+from pathlib import Path
+
+conf = Path("/etc/nginx/sites-enabled/seafile.nginx.conf")
+source = conf.read_text()
+start = source.index("    location / {")
+end = source.index("\n    }", start) + len("\n    }")
+fallback = (
+    source[start:end]
+    .replace("location / {", "location @seahub {")
+    .replace("proxy_pass http://127.0.0.1:8000/;", "proxy_pass http://127.0.0.1:8000;")
+)
+if "proxy_pass http://127.0.0.1:8000;" not in fallback:
+    raise ValueError("unexpected Seahub nginx proxy")
+route = """
+    location = /api2/ping/ {
+        error_page 418 502 503 504 = @seahub;
+        if ($request_method != GET) { return 418; }
+        if ($http_authorization != "") { return 418; }
+        if ($http_cookie != "") { return 418; }
+        if ($args != "") { return 418; }
+        proxy_intercept_errors on;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Accept $http_accept;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 2s;
+        proxy_pass http://127.0.0.1:8099;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+route += route.replace("/api2/ping/", "/api2/server-info/")
+# Token-authenticated transfer links and simple writes (writes.ts). It must
+# precede the read location: it also matches dir/ and passes GETs through.
+# The long timeout keeps nginx from retrying a slow write in Seahub.
+route += r"""
+    location ~ "^/(api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/|file/)?|api/v2\.1/repos/[0-9a-f-]{36}/dir/)$" {
+        error_page 418 502 503 = @seahub;
+        # Cookie writes need Seahub's CSRF check. Cookie reads continue to native.ts.
+        set $credentials "$request_method $http_authorization$http_cookie";
+        if ($credentials ~ " $") { return 418; }
+        set $credentials "$request_method $http_cookie";
+        if ($credentials ~ "^(POST|PUT|PATCH|DELETE) .") { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+route += r"""
+    location ~ "^/(api2/(auth/ping|account/info|repos)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
+        error_page 418 502 503 504 = @seahub;
+        if ($request_method != GET) { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header Accept $http_accept;
+        proxy_set_header Accept-Language $http_accept_language;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Seafile-Client-Version $http_x_seafile_client_version;
+        proxy_set_header X-Seafile-Platform-Version $http_x_seafile_platform_version;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 4s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+# Password login (api2 tokens). Hono answers 418 for anything it does not port.
+route += r"""
+    location = /api2/auth-token/ {
+        error_page 418 502 503 504 = @seahub;
+        if ($request_method != POST) { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 4s;
+        proxy_pass http://127.0.0.1:8095;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+# Logged-in web app pages (react_fake_view). Hono renders the exported shell.
+route += r"""
+    location ~ "^/(libraries/|my-libs/(deleted/)?|starred/|shared-libs/|groups/|group/[0-9]+/|activities/(all|mine)/|linked-devices/|share-admin-(libs|folders|share-links|upload-links)/|library/[-0-9a-f]{36}/.*)?$" {
+        error_page 418 502 503 504 = @seahub;
+        if ($request_method != GET) { return 418; }
+        if ($http_cookie = "") { return 418; }
+        proxy_intercept_errors on;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header Accept $http_accept;
+        proxy_set_header Accept-Language $http_accept_language;
+        proxy_set_header User-Agent $http_user_agent;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 4s;
+        proxy_pass http://127.0.0.1:8097;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+conf.write_text(source[:start] + route + fallback + "\n\n" + source[start:])
+
+history = Path(
+    "/opt/seafile/seafile-server-13.0.32/seahub/seahub/api2/endpoints/file_history.py"
+)
+source = history.read_text()
+anchor = "        start = (page - 1) * per_page\n"
+if source.count(anchor) != 1 or source.index(anchor) < source.index(
+    "class NewFileHistoryView"
+):
+    raise ValueError("unexpected history view")
+source = source.replace(
+    anchor,
+    """        from .history_bridge import history_page
+        result = history_page(repo_id, path, page, per_page, history_limit)
+        if result is not None:
+            response = Response(result)
+            response['X-Seafile-History'] = 'hono'
+            return response
+
+"""
+    + anchor,
+)
+compile(source, str(history), "exec")
+history.write_text(source)
+
+wsgi = history.parents[2] / "wsgi.py"
+with wsgi.open("a") as out:
+    out.write("""
+try:
+    from seahub.export_settings import export_settings
+    export_settings()
+except Exception:
+    import logging, pathlib
+    # Never leave Hono on the previous policy.
+    pathlib.Path("/run/seafile-public/settings.json").unlink(missing_ok=True)
+    logging.getLogger(__name__).exception("Public settings unavailable, using Seahub")
+""")
+    out.write("""
+try:
+    from seahub.export_shell import export_shell
+    export_shell()
+except Exception:
+    import logging, pathlib
+    pathlib.Path("/run/seafile-public/web.json").unlink(missing_ok=True)
+    logging.getLogger(__name__).exception("Web shell unavailable, using Seahub")
+""")
+
+# Create the directory before seafile.sh starts the Go fileserver. Only
+# the file server can create the socket, and only webapi can connect.
+start_script = Path("/scripts/start.py")
+source = start_script.read_text()
+marker = "    wait_for_mysql()"
+if source.count(marker) != 1:
+    raise ValueError("unexpected server startup")
+start_script.write_text(
+    source.replace(
+        marker,
+        """    import grp
+    native_dir = '/run/seafile-native'
+    os.makedirs(native_dir, mode=0o750, exist_ok=True)
+    os.chown(native_dir, 8000 if os.getenv('NON_ROOT') == 'true' else 0,
+             grp.getgrnam('webapi').gr_gid)
+    os.chmod(native_dir, 0o2750)
+    # A restarted container keeps /run: drop the exports until Seahub writes the current settings.
+    for stale in ('settings.json', 'web.json'):
+        if os.path.exists('/run/seafile-public/' + stale):
+            os.remove('/run/seafile-public/' + stale)
+"""
+        + marker,
+    )
+)
+
+shell = history.parents[4] / "seahub.sh"
+source = shell.read_text()
+launch = '    $PYTHON $gunicorn_exe seahub.wsgi:application -c "${gunicorn_conf}" --preload &'
+if source.count(launch) != 1:
+    raise ValueError("unexpected Seahub launch")
+shell.write_text(source.replace(launch, '''    if [[ "${SEAHUB_IDLE_SECONDS:-0}" != 0 ]]; then
+        /opt/webapi/seahub-idle "$PYTHON" "$gunicorn_exe" seahub.wsgi:application -c /opt/webapi/foreground.py --preload &
+    else
+''' + launch + '''
+    fi'''))

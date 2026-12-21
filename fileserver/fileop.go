@@ -539,85 +539,31 @@ func doFileRange(rsp http.ResponseWriter, r *http.Request, repo *repomgr.Repo, f
 		}
 	}
 
+	// Stream only the intersecting bytes, including partial edge blocks.
+	// Keep the original range intact for download accounting.
 	var off uint64
-	var pos uint64
-	var startBlock int
-	for i, v := range blkSize {
-		pos = start - off
-		off += v
-		if off > start {
-			startBlock = i
+	for i, size := range blkSize {
+		if off > end || i >= len(file.BlkIDs) {
 			break
 		}
-	}
-
-	// Read block from the start block and specified position
-	var i int
-	for ; i < len(file.BlkIDs); i++ {
-		if i < startBlock {
-			continue
-		}
-
-		blkID := file.BlkIDs[i]
-		var buf bytes.Buffer
-		if end-start+1 <= blkSize[i]-pos {
-			err := blockmgr.Read(repo.StoreID, blkID, &buf)
+		if off+size > start && size != 0 {
+			first := max(start, off) - off
+			length := min(end+1-off, size) - first
+			blkID := file.BlkIDs[i]
+			var err error
+			if length == size {
+				err = blockmgr.Read(repo.StoreID, blkID, rsp)
+			} else {
+				err = blockmgr.ReadRange(repo.StoreID, blkID, rsp, int64(first), int64(length))
+			}
 			if err != nil {
 				if !isNetworkErr(err) {
 					log.Errorf("failed to read block %s: %v", blkID, err)
 				}
 				return nil
 			}
-			recvBuf := buf.Bytes()
-			rsp.Write(recvBuf[pos : pos+end-start+1])
-			return nil
 		}
-
-		err := blockmgr.Read(repo.StoreID, blkID, &buf)
-		if err != nil {
-			if !isNetworkErr(err) {
-				log.Errorf("failed to read block %s: %v", blkID, err)
-			}
-			return nil
-		}
-		recvBuf := buf.Bytes()
-		_, err = rsp.Write(recvBuf[pos:])
-		if err != nil {
-			return nil
-		}
-		start += blkSize[i] - pos
-		i++
-		break
-	}
-
-	// Always read block from the remaining block and pos=0
-	for ; i < len(file.BlkIDs); i++ {
-		blkID := file.BlkIDs[i]
-		var buf bytes.Buffer
-		if end-start+1 <= blkSize[i] {
-			err := blockmgr.Read(repo.StoreID, blkID, &buf)
-			if err != nil {
-				if !isNetworkErr(err) {
-					log.Errorf("failed to read block %s: %v", blkID, err)
-				}
-				return nil
-			}
-			recvBuf := buf.Bytes()
-			_, err = rsp.Write(recvBuf[:end-start+1])
-			if err != nil {
-				return nil
-			}
-			break
-		} else {
-			err := blockmgr.Read(repo.StoreID, blkID, rsp)
-			if err != nil {
-				if !isNetworkErr(err) {
-					log.Errorf("failed to read block %s: %v", blkID, err)
-				}
-				return nil
-			}
-			start += blkSize[i]
-		}
+		off += size
 	}
 
 	oper := "web-file-download"

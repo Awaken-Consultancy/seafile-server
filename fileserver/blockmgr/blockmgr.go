@@ -43,3 +43,8 @@ func Stat(repoID string, blockID string) (int64, error) {
 	ret, err := store.Stat(repoID, blockID)
 	return ret, err
 }
+
+// ReadRange streams part of a block without buffering the entire block.
+func ReadRange(repoID, blockID string, w io.Writer, offset, length int64) error {
+	return store.ReadRange(repoID, blockID, w, offset, length)
+}
