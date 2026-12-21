@@ -118,9 +118,9 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   async function guard(c: Context<{ Bindings: Bun.Server<unknown> }>, sessions = true) {
     const cookie = c.req.header("Cookie") !== undefined;
     if ((cookie && !sessions) || !wantsJson(c)) fallback();
-    const settings: Settings = await Bun.file("/run/seafile-public/settings.json").json();
+    const settings: Settings = await Bun.file("/run/seafile-public/settings.json").json().catch(fallback);
     if (!settings.nativeReads || !settings.fileServerRoot) fallback();
-    // Bun drops a request idle for 10s, which nginx sees as 502 and repeats in Seahub.
+    // Allow slow requests to finish before Bun closes the connection.
     c.env.timeout(c.req.raw, 60);
     const token = await (cookie ? webSession(c) : tokenUser(sql, c));
     if (!token) return fallback();
@@ -407,9 +407,9 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   app.get("*", c => next.fetch(c.req.raw));
   app.all("*", fallback);
   app.onError((err, c) => {
-    if (err instanceof WriteFailed) return c.json({ error_msg: "Internal Server Error" }, 500);
-    if (!(err instanceof Fallback)) console.warn("native write unavailable", (err as { code?: string }).code ?? err.name);
-    return c.body(null, 418);
+    if (err instanceof Fallback) return c.body(null, 418);
+    if (!(err instanceof WriteFailed)) console.warn("native write unavailable", (err as { code?: string }).code ?? err.name);
+    return c.json({ error_msg: "Internal Server Error" }, 500);
   });
   return app;
 }

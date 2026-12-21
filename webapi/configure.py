@@ -40,10 +40,11 @@ route += route.replace("/api2/ping/", "/api2/server-info/").replace(
 )
 # Transfer links, simple writes, sharing, shared links and the library list (writes.ts). It must precede
 # the read location: it also matches dir/ and passes GETs through.
-# The long timeout keeps nginx from retrying a slow write in Seahub.
+# Only an explicit handoff permits replay. A gateway error can follow a committed write.
 route += r"""
     location ~ "^/(api2/((repos|default-repo|repo-tokens|shared-links|shared-upload-links)/|beshared-repos/[0-9a-f-]{36}/)|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/(shared_items/)?|file/(shared-link/)?)?|api/v2\.1/(starred-items/|shared-repos/([0-9a-f-]{36}/)?|shared-folders/|shareable-groups/|repo-folder-share-info/|(share|upload)-links/(clean-invalid/|[0-9a-f]+/)?|multi-share-links/(batch/)?|repos/([0-9a-f-]{36}/((dir|file)/|(share|upload)-links/([0-9a-f]+/)?)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
-        error_page 418 502 503 = @seahub;
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
         # A token or a cookie, never both. Hono checks the CSRF token of cookie writes.
         set $credentials "$http_authorization|$http_cookie";
         if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
@@ -84,7 +85,8 @@ route += r"""
 # Password login (api2 tokens). Hono answers 418 for anything it does not port.
 route += r"""
     location = /api2/auth-token/ {
-        error_page 418 502 503 504 = @seahub;
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
         if ($request_method != POST) { return 418; }
         proxy_intercept_errors on;
         proxy_set_header Host $http_host;
@@ -115,11 +117,11 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
-# Visitors of plain share and upload links (public.ts). The long timeout and the missing 504
-# keep nginx from counting a slow visit twice.
+# Visitors of plain share and upload links (public.ts). A lost response may follow a counted visit.
 route += r"""
     location ~ "^/((f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload)|upload-links/[a-f0-9]+/upload)/)$" {
-        error_page 418 502 503 = @seahub;
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
         if ($request_method != GET) { return 418; }
         client_max_body_size 0;
         proxy_intercept_errors on;

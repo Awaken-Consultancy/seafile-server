@@ -3,7 +3,7 @@ import type { SQL } from "bun";
 import { readHistory } from "./history";
 import { readWeb, sessionUser } from "./web";
 import { avatar, clientRead } from "./client";
-import { english } from "./writes";
+import { english, fallback } from "./writes";
 import { isIPv4, isIPv6 } from "node:net";
 
 export type Settings = {
@@ -29,7 +29,7 @@ export async function rpc<T>(operation: string, user: string, args: object = {})
     body: JSON.stringify({ user, ...args }),
     signal: AbortSignal.timeout(1500),
   });
-  if (!response.ok) throw new Error("Seahub required");
+  if (!response.ok) return fallback();
   return response.json() as Promise<T>;
 }
 

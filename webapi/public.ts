@@ -58,7 +58,7 @@ export function publicApp(sql: SQL) {
 
   // What every visit needs: exported settings that still hold and a visitor without a session.
   async function visitor(c: Context<{ Bindings: Bun.Server<unknown> }>) {
-    const read = (name: string) => Bun.file(`/run/seafile-public/${name}.json`).json();
+    const read = (name: string) => Bun.file(`/run/seafile-public/${name}.json`).json().catch(fallback);
     const [web, site, settings]: [Web | null, Public, Settings & { fileServerRoot?: string }] =
       await Promise.all([readWeb(), read("public"), read("settings")]);
     const cookie = c.req.header("Cookie") ?? "";
@@ -144,7 +144,7 @@ export function publicApp(sql: SQL) {
   }
 
   app.use("*", async (c, next) => {
-    // Bun drops a request idle for 10s, which nginx sees as 502 and repeats in Seahub.
+    // Allow slow requests to finish before Bun closes the connection.
     c.env.timeout(c.req.raw, 60);
     await next();
   });
@@ -309,9 +309,9 @@ export function publicApp(sql: SQL) {
   app.all("*", fallback);
   app.onError((err, c) => {
     // Never the message: it can hold a path.
-    if (err instanceof WriteFailed) return c.text("Internal Server Error", 500);
-    if (!(err instanceof Fallback)) console.warn("public link unavailable", (err as { code?: string }).code ?? err.name);
-    return new Response(null, { status: 418 });
+    if (err instanceof Fallback) return new Response(null, { status: 418 });
+    if (!(err instanceof WriteFailed)) console.warn("public link unavailable", (err as { code?: string }).code ?? err.name);
+    return c.text("Internal Server Error", 500);
   });
   return app;
 }

@@ -16,10 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "seafile/tests/disposable"))
-from run import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Server, sh, teardown, wait_until  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("check_web")

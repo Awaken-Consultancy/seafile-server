@@ -16,10 +16,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "seafile/tests/disposable"))
-from run import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Server, sh, teardown, wait_until  # noqa: E402
 
 log = logging.getLogger("check_client")
 run = uuid.uuid4().hex[:10]
@@ -332,7 +330,7 @@ try:
     assert call("GET", "/api2/ping/", None, headers=QT)[:3] == (200, "seahub", "pong")  # no backend header on ping
     assert login(admin_id, headers, platform="mac", device_id="c" * 40, device_name="laptop", client_version="9.0.16",
                  platform_version="") == device
-    age(f"last_login_ip='198.51.100.1', last_accessed=UTC_TIMESTAMP() - INTERVAL 9 HOUR")  # woke on another network
+    age("last_login_ip='198.51.100.1', last_accessed=UTC_TIMESTAMP() - INTERVAL 9 HOUR")  # woke on another network
     for round_, requests in enumerate((startup, poll, poll)):
         for path in requests:
             result = call("GET", path, device, headers=headers)

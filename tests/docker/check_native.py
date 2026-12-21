@@ -9,25 +9,11 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
-from pathlib import Path
 
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[3] / "seafile/tests/disposable")
-)
-from run import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Bench, sh, teardown, wait_until  # noqa: E402
 
 run = uuid.uuid4().hex[:10]
 idle = "--idle" in sys.argv
-
-
-class Bench(Server):
-    def _run(self, role, image, *args):
-        if args and args[0] == "--tmpfs":
-            args = ("-v", *args[1:])
-        if role == "db":
-            cnf = Path(__file__).resolve().parents[2] / "docker/compose/low-memory.cnf"
-            args = (*args, "-v", f"{cnf}:/etc/mysql/conf.d/low-memory.cnf:ro")
-        super()._run(role, image, *args)
 
 
 s = Bench(

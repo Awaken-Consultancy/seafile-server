@@ -96,8 +96,8 @@ export function authApp(sql: SQL) {
     const header = (name: string) => c.req.header(name);
     if (["Cookie", "Authorization", "X-Seafile-OTP", "X-Seafile-S2FA", "X-Seafile-2FA-Trust-Device"].some(header) ||
         (env.CACHE_PROVIDER || "redis") !== "redis") return fallback();
-    const settings = await Bun.file("/run/seafile-public/settings.json").json();
-    const login: Login | null = settings.nativeReads ? settings.login : null;
+    const settings = await Bun.file("/run/seafile-public/settings.json").json().catch(() => null);
+    const login: Login | null = settings?.nativeReads ? settings.login : null;
     if (!login) return fallback();
     const forwarded = header("X-Forwarded-For");
     if (!forwarded) return fallback();
@@ -178,7 +178,7 @@ export function authApp(sql: SQL) {
   });
   app.onError((err, c) => {
     console.warn("native login unavailable", (err as { code?: string }).code ?? err.name);
-    return c.body(null, 418);
+    return c.body(null, 500);
   });
   return app;
 }
