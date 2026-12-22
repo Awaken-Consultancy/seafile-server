@@ -1,6 +1,7 @@
 import { createApp } from "./app";
 import { readServerInfo } from "./server-info";
 import { SQL } from "bun";
+import { rmSync } from "node:fs";
 import { historyApp } from "./history";
 
 const env = process.env;
@@ -18,6 +19,8 @@ const app = createApp(3000, Date.now, sql ? () => readServerInfo(sql) : undefine
 Bun.serve({ hostname: "127.0.0.1", port: 8099, fetch: app.fetch });
 
 if (sql) {
+  // A killed process leaves its socket behind, and listening on it again fails.
+  rmSync("/run/seafile-webapi/history.sock", { force: true });
   Bun.serve({ unix: "/run/seafile-webapi/history.sock", fetch: historyApp(sql).fetch });
 }
 

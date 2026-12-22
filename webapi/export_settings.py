@@ -165,6 +165,7 @@ def library_view_settings(activity):
         "resumable": bool(settings.ENABLE_RESUMABLE_FILEUPLOAD),
         "resetPasswords": bool(settings.ENABLE_RESET_ENCRYPTED_REPO_PASSWORD),
         "historySetting": bool(config.ENABLE_REPO_HISTORY_SETTING),
+        "notifier": bool(settings.ENABLE_NOTIFICATION_SERVER),
         "cleanTrash": activity
         and bool(config.ENABLE_USER_CLEAN_TRASH)
         and receivers(signals.clean_up_repo_trash) == {"seahub.handlers.clean_up_repo_trash_cb"},

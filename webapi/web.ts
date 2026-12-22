@@ -2,9 +2,10 @@ import { pyQuote } from "./writes";
 import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import type { SessionPolicy } from "./session";
+import { passwordKey, type SessionPolicy } from "./session";
 import { loginPage, loginPost, type LoginPage } from "./login";
 import type { LogoutPage } from "./accounts";
+import { adminGate, type Admin } from "./admin";
 import { inflateSync } from "node:zlib";
 
 // Written by export_shell.py at Seahub startup. Private: holds SECRET_KEY.
@@ -12,6 +13,7 @@ export type Web = {
   session?: SessionPolicy | null;
   login?: LoginPage | null;
   logout?: LogoutPage | null;
+  admin?: Admin | null;
   ready: boolean; secret: string; constance: string;
   sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
   csrf: { header: string; trustedOrigins: string[]; cookieDomain: string | null } | null;
@@ -59,28 +61,33 @@ export function englishOnly(c: Context, web: Web) {
   return (c.req.header("Accept-Language") || "en").split(",").every(t => /^\s*en(?:-[\w-]+)?\s*(?:;|$)/i.test(t));
 }
 
-// Mirror Seahub's middleware chain for a cookie request: session, password hash, flags.
-// Never cache: every request re-reads the session row and the account.
-export async function sessionUser(sql: SQL, c: Context, web: Web) {
-  if (!web.ready || c.req.header("Authorization") || !englishOnly(c, web)) return null;
+// The live, signed session a request names, whoever it belongs to.
+export async function readSession(sql: SQL, c: Context, web: Web) {
   const key = cookies(c.req.header("Cookie") ?? "").get(web.sessionCookie);
   if (!key || !/^[a-z0-9]{32}$/.test(key)) return null;
   const rows = await sql`SELECT session_data FROM django_session
     WHERE session_key=${key} AND expire_date > UTC_TIMESTAMP(6)`;
-  if (rows.length !== 1) return null;
-  const session = decodeSession(rows[0].session_data, web.secret);
+  const session = rows.length === 1 ? decodeSession(rows[0].session_data, web.secret) : null;
+  return session && { key, session };
+}
+
+// Mirror Seahub's middleware chain for a cookie request: session, password hash, flags.
+// Never cache: every request re-reads the session row and the account.
+// `forced` also accepts a session that has to change its password first.
+export async function sessionUser(sql: SQL, c: Context, web: Web, forced = false) {
+  if (!web.ready || c.req.header("Authorization") || !englishOnly(c, web)) return null;
+  const { key, session } = await readSession(sql, c, web) ?? {};
   const user = session?._auth_user_name;
   if (typeof user !== "string" || session!._auth_user_backend_2 !== "seahub.base.accounts.AuthBackend" ||
-      session!.force_passwd_change || session!.dark_mode) return null;
+      (session!.force_passwd_change && !forced) || session!.dark_mode) return null;
   const [account] = await sql`
     SELECT (SELECT passwd FROM ${sql(ccnet)}.EmailUser WHERE email=${user}) AS passwd,
       EXISTS(SELECT 1 FROM ${sql(ccnet)}.UserRole WHERE email=${user}) AS role`;
   const passwd = account.passwd as string | null;
   if (!passwd || passwd === "!" || Number(account.role)) return null;
-  const md5 = (s: string) => createHash("md5").update(s).digest("hex");
-  if (session!.password_session_password_hash_key !== md5(md5(passwd) + web.secret)) return null;
+  if (session!.password_session_password_hash_key !== passwordKey(web, passwd)) return null;
   if (!await sameConstance(sql, web)) return null;
-  return { user, refresh: null, mobile: Boolean(session!.MOBILE_LOGIN) };
+  return { user, refresh: null, mobile: Boolean(session!.MOBILE_LOGIN), key: key!, session: session! };
 }
 
 // Whether the admin web settings still match the ones exported at Seahub startup.
@@ -93,7 +100,7 @@ export async function sameConstance(sql: SQL, web: Pick<Web, "constance">) {
 // Like Django's get_token(): renew the CSRF cookie on every rendered page.
 export function setCsrf(c: Context, web: Web, csrf: string) {
   const expires = new Date(Date.now() + web.csrfAge * 1000).toUTCString();
-  c.header("Set-Cookie", `${web.csrfCookie}=${csrf}` + web.csrfAttributes.replace("{expires}", expires));
+  c.header("Set-Cookie", `${web.csrfCookie}=${csrf}` + web.csrfAttributes.replace("{expires}", expires), { append: true });
 }
 
 const CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -175,6 +182,15 @@ export const viewport = (agent?: string, accept?: string) => handheld(agent, acc
 // react_fake_view pages without page-specific checks, plus lib_view.
 const SHELL = /^\/(?:|libraries\/|my-libs\/|my-libs\/deleted\/|starred\/|shared-libs\/|groups\/|group\/\d+\/|activities\/(?:all|mine)\/|linked-devices\/|share-admin-(?:libs|folders|share-links|upload-links)\/|library\/[-0-9a-f]{36}\/(?:([^/]+)\/(.*))?)$/;
 
+// sysadmin_react_fake_view pages. The rest of /sys/ (sudo, exports, previews) stays in Seahub.
+const SYS = new RegExp("^/sys/(?:info|statistics/(?:file|storage|user|traffic|reports|metrics)|devices/(?:desktop|mobile|errors)|notifications|" +
+  "web-settings|all-libraries|all-wikis|search-libraries|system-library|trash-libraries|libraries/[-0-9a-f]{36}(?:/[^/]+/.*)?|" +
+  "groups(?:/\\d+/(?:libraries|members))?|search-groups|departments(?:/\\d+(?:/(?:members|libraries))?)?|" +
+  "users(?:/[^/]+(?:/(?:owned-libraries|shared-libraries|shared-links|groups))?)?|search-users|" +
+  "logs/(?:login|file-access|file-update|share-permission|repo-transfer|group-member-audit)|admin-logs/(?:operation|login)|" +
+  "share-links|upload-links|terms-and-conditions|invitations|abuse-reports)/$");
+export const isSysPage = (path: string) => SYS.test(path);
+
 export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: object, timeout?: number) => Promise<T>) {
   const app = new Hono<{ Bindings: Bun.Server<unknown> }>();
   app.post("/accounts/login/", c => loginPost(c, sql));
@@ -234,7 +250,8 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
         "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=604800",
       });
     }
-    if (!match) return fallback();
+    const sys = isSysPage(path);
+    if (!match && !(sys && web.admin)) return fallback();
     const csrf = cookies(c.req.header("Cookie") ?? "").get(web.csrfCookie);
     if (!csrf || !/^[A-Za-z0-9]{32}$/.test(csrf)) return fallback();
     const session = await sessionUser(sql, c, web);
@@ -242,9 +259,24 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
     const { user } = session;
     // The Go service rejects inactive or missing accounts.
     const { is_staff } = await rpc<{ is_staff: boolean }>("account", user);
-    if (match[1] !== undefined) {
+    let shell = web.shell[is_staff ? "true" : "false"];
+    if (sys) {
+      if (!is_staff) return fallback();
+      const role = await adminGate(sql, rpc, web.admin!, user, []);
+      // sys_staff_required. The page of an unknown role depends on more than its permissions.
+      if (!Object.hasOwn(web.admin!.shell, role)) return fallback();
+      if (web.admin!.sudo && !(Number(session.session.sudo_expire_ts ?? 0) > Date.now() / 1000)) {
+        if (new URL(c.req.url).search || !/^[\w\/.@-]+$/.test(raw)) return fallback();
+        c.header("Vary", "Accept-Language, Cookie");
+        c.header("Content-Language", "en");
+        c.header("X-Seafile-Backend", "hono");
+        c.header("Content-Type", "text/html; charset=utf-8");
+        return c.body(null, 302, { Location: "/sys/sudo/?next=" + pyQuote(raw) });
+      }
+      shell = web.admin!.shell[role];
+    } else if (match![1] !== undefined) {
       // normalize_dir_path; Go rejects anything path.Clean would change.
-      const dir = "/" + match[2].replace(/^\/+|\/+$/g, "");
+      const dir = "/" + match![2].replace(/^\/+|\/+$/g, "");
       await rpc("dir-id", user, { repo: path.slice(9, 45), path: dir });
     }
     const [row] = await sql`
@@ -256,7 +288,7 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
           OR (cfg_group='fileserver' AND cfg_key='max_upload_size')) AS conf
       FROM (SELECT ${user} AS email) u LEFT JOIN profile_profile p ON p.user=u.email LIMIT 2`;
     // A guide-enabled user makes Seahub create the default library.
-    if (Number(row.avatar) || row.guide !== "0" || Number(row.note) || Number(row.conf)) return fallback();
+    if (Number(row.avatar) || (!sys && row.guide !== "0") || Number(row.note) || Number(row.conf)) return fallback();
     const contact = row.contact_email || user;
     const name = row.nickname?.trim() || contact.split("@")[0];
     const values: Record<string, string> = {
@@ -264,7 +296,7 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
       viewport: viewport(agent, c.req.header("Accept")),
     };
     // One pass, so a nickname such as "{{contact}}" is not expanded again.
-    const html = web.shell[is_staff ? "true" : "false"]
+    const html = shell
       .replace(/\{\{(csrf|name|contact|username|viewport)\}\}/g, (_, key) => values[key]);
     setCsrf(c, web, csrf);
     c.header("Vary", "Cookie, Accept-Language");

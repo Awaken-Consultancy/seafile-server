@@ -58,7 +58,7 @@ export function constanceValue(text: string): number | null {
   return null;
 }
 
-const newKey = () => Buffer.from(crypto.getRandomValues(new Uint8Array(20))).toString("hex");
+export const newKey = () => Buffer.from(crypto.getRandomValues(new Uint8Array(20))).toString("hex");
 const ascii = (s: string, max: number) => /^[\x20-\x7e]*$/.test(s) && s.length <= max;
 
 // Seahub's SimpleRateThrottle: a sliding minute per visitor address chain.

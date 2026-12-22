@@ -32,7 +32,7 @@ type Helpers = {
 };
 
 const DAY = 86400000;
-const PERMISSIONS: Record<string, [edit: boolean, download: boolean, upload: boolean]> = {
+export const PERMISSIONS: Record<string, [edit: boolean, download: boolean, upload: boolean]> = {
   view_download: [false, true, false], view_only: [false, false, false], edit_download: [true, true, false],
   edit_only: [true, false, false], view_download_upload: [false, true, true],
 };
@@ -40,7 +40,7 @@ const TOKEN = /^[0-9a-f]{1,100}$/;
 const falsy = (v: unknown) => v === undefined || v === null || v === "" || v === 0 || v === false;
 const given = (v: unknown, missing: unknown) => v === undefined ? missing : v;
 const strip = (p: string) => p.replace(/(.)\/+$/, "$1");
-const objName = (p: string) => p === "/" ? "/" : strip(p).split("/").at(-1)!;
+export const objName = (p: string) => p === "/" ? "/" : strip(p).split("/").at(-1)!;
 const sqlTime = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 // Python compares strings by code point.
 const byName = (a: { obj_name: string }, b: { obj_name: string }) => Buffer.compare(Buffer.from(a.obj_name), Buffer.from(b.obj_name));

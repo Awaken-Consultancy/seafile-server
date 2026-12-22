@@ -24,6 +24,8 @@ type groupRequest struct {
 	Start  int
 	Limit  int
 	Roles  map[string]bool // Seahub's permission for this operation by role
+	// Set by webapi_admin.go, which checked the caller: User only names the owner.
+	forAdmin bool
 }
 
 type groupMember struct {
@@ -155,7 +157,7 @@ func webGroups(ctx context.Context, q groupRequest) (any, error) {
 	call := rpcclient.Call
 	raw, err := call("get_emailuser", q.User)
 	account, ok := raw.(map[string]any)
-	if err != nil || !ok || account["is-active"] != true || account["email"] != q.User {
+	if err != nil || !ok || (account["is-active"] != true && !q.forAdmin) || account["email"] != q.User {
 		return nil, errUnsupported
 	}
 	// change makes one RPC. Until the first one Seahub can still take over.

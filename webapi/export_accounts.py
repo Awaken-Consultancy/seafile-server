@@ -53,8 +53,6 @@ def export_logout():
 def account_settings(receivers):
     from django.db.models import signals
     from seahub.api2.endpoints import search_user
-    from seahub.constants import DEFAULT_ADMIN
-    from seahub.role_permissions.utils import get_enabled_admin_role_permissions_by_role
     from seahub.group.signals import add_user_to_group
     from seahub.profile.models import Profile
     from seahub.profile import settings as profile
@@ -65,7 +63,6 @@ def account_settings(receivers):
         return None
     roles = ENABLED_ROLE_PERMISSIONS.items()
     return {
-        "systemNotices": bool(get_enabled_admin_role_permissions_by_role(DEFAULT_ADMIN)["other_permission"]),
         "addGroup": {role: bool(p["can_add_group"]) for role, p in roles},
         "addressBook": {role: bool(p["can_use_global_address_book"]) for role, p in roles},
         "members": receivers(add_user_to_group) == {"seahub.notifications.models.add_user_to_group_cb"}

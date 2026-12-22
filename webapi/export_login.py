@@ -42,6 +42,8 @@ def export_login():
         return {
             'html': html.replace(DESKTOP, '{{viewport}}').replace(target, 'name="next" value="{{next}}"'),
             'month': datetime.now().month, 'custom': custom_images(),
+            # Failed attempts replace this line.
+            'errors': not settings.LOGIN_ERROR_DETAILS and html.count('<p class="error mt-2 hide"></p>') == 1,
             'limit': config.LOGIN_ATTEMPT_LIMIT, 'freeze': bool(config.FREEZE_USER_ON_LOGIN_FAILED),
         }
     except Exception:

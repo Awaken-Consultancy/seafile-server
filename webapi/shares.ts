@@ -24,7 +24,7 @@ export function detail(from: string, repo: string, path: string, extra: { group?
     `"path": ${pyJson(path)}, "org_id": null` + (extra.permission ? `, "permission": "${extra.permission}"` : "") + "}";
 }
 
-const notify = (tx: SQL, to: string, type: string, text: string) =>
+export const notify = (tx: SQL, to: string, type: string, text: string) =>
   tx`INSERT INTO notifications_usernotification (to_user, msg_type, detail, timestamp, seen)
     VALUES (${to.toLowerCase()}, ${type}, ${text}, UTC_TIMESTAMP(6), 0)`;
 

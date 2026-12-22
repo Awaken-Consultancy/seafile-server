@@ -31,6 +31,7 @@ type fileRequest struct {
 	IP       string
 	Agent    string
 	Link     string // the shared folder of a public link
+	Visitor  string // its logged-in visitor, if any
 	Siblings bool
 }
 
@@ -345,7 +346,7 @@ func publicZip(ctx context.Context, q fileRequest) (any, error) {
 		return nil, errUnsupported
 	}
 	full, visitor := strings.TrimSuffix(real, "/")+"/", q
-	visitor.User = ""
+	visitor.User = q.Visitor
 	if q.Names == nil {
 		name := path.Base(real)
 		if real == "/" {

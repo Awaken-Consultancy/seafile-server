@@ -90,11 +90,34 @@ def patch_link_access(source):
 """ + old)
 
 
+def patch_comments(source):
+    # These views only asked for access to the library in the address, so a member
+    # of any library could read and change the comments of every file.
+    old = 'permission_classes = (IsAuthenticated, IsRepoAccessible)'
+    view = 'class FileCommentsView(APIView):'
+    if source.count(old) != 4 or source.count(view) != 1:
+        raise ValueError('Unexpected Seahub comment views')
+    return source.replace(old, 'permission_classes = (IsAuthenticated, IsFileOfRepo)').replace(view, '''class IsFileOfRepo(IsRepoAccessible):
+    def has_permission(self, request, view, obj=None):
+        if not super().has_permission(request, view, obj):
+            return False
+        file = FileUUIDMap.objects.get_fileuuidmap_by_uuid(view.kwargs['file_uuid'])
+        # A shared folder is a library of its own, but its files are filed under the original one.
+        repo_id, folder = FileUUIDMap.get_origin_repo_id_and_parent_path(view.kwargs['repo_id'], '/')
+        return file is None or (file.repo_id == repo_id and
+                                (file.parent_path.rstrip('/') + '/').startswith(folder.rstrip('/') + '/'))
+
+
+''' + view).replace('from seahub.views import check_folder_permission\n',
+                     'from seahub.views import check_folder_permission\nfrom seahub.tags.models import FileUUIDMap\n')
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1])
     for name, patch in [('api2/endpoints/file_history.py', patch_history), ('share/utils.py', patch_admin),
                         ('api2/endpoints/shared_repos.py', patch_unshare),
-                        ('api2/endpoints/internal_api.py', patch_link_access)]:
+                        ('api2/endpoints/internal_api.py', patch_link_access),
+                        ('api2/endpoints/file_comments.py', patch_comments)]:
         path = root / name
         patched = patch(path.read_text())
         compile(patched, str(path), 'exec')

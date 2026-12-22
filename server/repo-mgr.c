@@ -1865,9 +1865,8 @@ seaf_repo_manager_delete_repo_tokens_by_email (SeafRepoManager *mgr,
     int rc;
 
     template = "SELECT u.token "
-        "FROM RepoUserToken u, RepoTokenPeerInfo p "
-        "WHERE u.token = p.token "
-        "AND u.email = ?";
+        "FROM RepoUserToken u "
+        "WHERE u.email = ?";
     rc = seaf_db_statement_foreach_row (mgr->seaf->db, template,
                                         collect_token_list, &token_list,
                                         1, "string", email);
@@ -1879,9 +1878,10 @@ seaf_repo_manager_delete_repo_tokens_by_email (SeafRepoManager *mgr,
     if (rc == 0)
         goto out;
 
+    /* A token that no client has used yet has no peer info. */
     rc = seaf_db_statement_query (mgr->seaf->db, "DELETE u.*, p.* "
-                                  "FROM RepoUserToken u, RepoTokenPeerInfo p "
-                                  "WHERE u.token=p.token AND "
+                                  "FROM RepoUserToken u LEFT JOIN RepoTokenPeerInfo p "
+                                  "ON u.token=p.token WHERE "
                                   "u.email = ?",
                                   1, "string", email);
     if (rc < 0) {

@@ -154,8 +154,8 @@ try:
     assert submit(s.email, s.password, secret, origin="https://other.invalid")[:2] == (403, None)
     assert submit(s.email, s.password, secret, field="!" * 32)[:2] == (403, None)
     assert submit(s.email, s.password, secret, ip=ip)[:2] == (200, None)
-    assert submit(s.email, "incorrect", secret)[:2] == (200, None)
-    assert submit(s.email, s.password, secret)[:2] == (302, None)  # pending attempts cleared by Seahub
+    assert submit(s.email, "incorrect", secret)[:2] == (200, "hono")
+    assert submit(s.email, s.password, secret)[:2] == (302, "hono")  # clears the failed attempt
     before = int(db(f"SELECT COUNT(*) FROM sysadmin_extra_userloginlog WHERE username='{s.email}' AND login_success=1"))
     status, backend, head = submit(s.email, s.password, secret, remember=True, field=token)
     assert (status, backend) == (302, "hono"), (status, backend)

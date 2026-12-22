@@ -39,6 +39,18 @@ export const finish = <T>(work: Promise<T>) => work.catch(err => {
   throw new WriteFailed();
 });
 
+// The other receivers of repo_deleted.
+export async function forgetLibrary(tx: SQL, repo: string) {
+  await tx`DELETE FROM share_orgfileshare WHERE file_share_id IN (SELECT id FROM share_fileshare WHERE repo_id=${repo})`;
+  await tx`DELETE FROM share_fileshare WHERE repo_id=${repo}`;
+  await tx`DELETE FROM share_uploadlinkshare WHERE repo_id=${repo}`;
+  await tx`DELETE FROM share_extrasharepermission WHERE repo_id=${repo}`;
+  await tx`DELETE FROM share_extragroupssharepermission WHERE repo_id=${repo}`;
+  await tx`DELETE FROM custom_share_permission WHERE repo_id=${repo}`;
+  await tx`DELETE FROM repo_auto_delete WHERE repo_id=${repo}`;
+  await tx`DELETE FROM wiki_wiki WHERE repo_id=${repo}`;
+}
+
 export function reposRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers) {
   // api2 Repos.post.
   app.post("/api2/repos/", async c => {
@@ -82,14 +94,7 @@ export function reposRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers
     const { name } = await call<{ name: string }>("repo-delete", user, { repo });
     await finish(sql.begin(async tx => {
       await activity(tx, "delete", user, repo, name);
-      await tx`DELETE FROM share_orgfileshare WHERE file_share_id IN (SELECT id FROM share_fileshare WHERE repo_id=${repo})`;
-      await tx`DELETE FROM share_fileshare WHERE repo_id=${repo}`;
-      await tx`DELETE FROM share_uploadlinkshare WHERE repo_id=${repo}`;
-      await tx`DELETE FROM share_extrasharepermission WHERE repo_id=${repo}`;
-      await tx`DELETE FROM share_extragroupssharepermission WHERE repo_id=${repo}`;
-      await tx`DELETE FROM custom_share_permission WHERE repo_id=${repo}`;
-      await tx`DELETE FROM repo_auto_delete WHERE repo_id=${repo}`;
-      await tx`DELETE FROM wiki_wiki WHERE repo_id=${repo}`;
+      await forgetLibrary(tx, repo);
     }));
     return reply(c, "success");
   };

@@ -3,6 +3,7 @@ import type { SQL } from "bun";
 import { clientWrites } from "./client";
 import { rpc, touchDevice, tokenUser, authorNames, relativeTime, fileSize, renderListing, wantsJson } from "./native";
 import { accountsRoutes } from "./accounts";
+import { adminRoutes } from "./admin";
 import { groupsRoutes } from "./groups";
 import { linkRoutes } from "./links";
 import { reposRoutes } from "./repos";
@@ -10,6 +11,8 @@ import { sharesRoutes } from "./shares";
 import { zipRoutes } from "./zip";
 import { libraryRoutes } from "./library";
 import { trashRoutes } from "./trash";
+import { signinRoutes } from "./signin";
+import { userCallRoutes } from "./user_calls";
 import { csrfAllows, readWeb, sameConstance, sessionUser, type Web } from "./web";
 
 // Transfer links and simple writes, with a token or a web session. Go repeats every
@@ -415,6 +418,9 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   groupsRoutes(app, sql, { guard, reply, call });
   libraryRoutes(app, sql, { guard, reply, call });
   trashRoutes(app, sql, { guard, reply, call });
+  adminRoutes(app, sql, { guard, reply, call });
+  signinRoutes(app, sql, { guard, reply, call });
+  userCallRoutes(app, sql, { guard, reply, call });
   app.get("*", c => next.fetch(c.req.raw));
   app.all("*", fallback);
   app.onError((err, c) => {

@@ -181,6 +181,9 @@ def twin(method, path, body=None, status=200, native=True, changed=True, who=Non
         if isinstance(reply[2], dict) and reply[2].get("task_id"):
             finish(reply[2]["task_id"], reply is want)
     after = settle(*pairs)
+    if not changed:
+        # seafevents may still be filing the trash of an earlier commit. settle() compared those rows with Seahub's.
+        before, after = ([(files, re.sub(r"(?m)^trash\t.*\n?", "", held), log) for files, held, log in side] for side in (before, after))
     assert (after != before) == changed, (path, body, before, after)
     log.info("%s %s %s %s -> %s", "parity" if native else "fallback", method, path, json.dumps(body, ensure_ascii=False), status)
     return got[2], want[2]

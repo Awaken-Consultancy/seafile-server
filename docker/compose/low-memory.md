@@ -50,8 +50,8 @@ fallback and wake Gunicorn on every check, so a green health check does
 not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
-This is still a staged migration. 2FA, single sign-on, failed logins, admin,
-protected public links, office viewers, editors, department libraries and
+This is still a staged migration. 2FA, single sign-on, password reset by mail,
+admin logs and statistics, office viewers, editors, department libraries and
 languages other than English still need Django. Keep Seahub installed,
 including its startup and migration scripts.
 
@@ -215,13 +215,30 @@ plain links are native too. Text and office previews, libraries with file tags a
 Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
 all public links on Seahub.
 
+Password-protected share and upload links work without Django
+(webapi/public.ts, webapi/public_writes.ts), including the password page. A
+link stays unlocked for that visitor only, and locks again when its password
+changes. Logged-in visitors, links for specific users, text and Markdown
+previews, upload notices and saving shared files to a library are native too.
+Email verification codes, old password hashes, office previews and refusals
+stay on Seahub.
+
+Internal links, library API tokens, file comments and share information are
+native for signed-in users (webapi/user_calls.ts). With the notification
+server on, comment changes stay on Seahub. The image also patches Seahub so
+that file comments can only be reached through the library that holds the file.
+Before this, a member of any library could read and change them by file id.
+
 Browser sign-in and sign-out are native (webapi/login.ts, webapi/session.ts,
-webapi/accounts.ts). Seahub renders the stock pages once at startup. Hono
-only completes a correct password for a local account that has no failed
-attempts pending. It writes a normal Django session, the last login and the
-login log in one transaction. Seahub handles wrong passwords, CAPTCHA, account
-freezing, forced password changes, two-factor login, non-default roles and
-single sign-on.
+webapi/accounts.ts, webapi/signin.ts, fileserver/webapi_signin.go). Seahub
+renders the stock pages once at startup. Hono writes a normal Django session,
+the last login and the login log in one transaction. Wrong passwords count in
+the same Redis counters as in Seahub. Changing a password, forced or not, the
+profile page, the language switch, mail intervals and the WebDAV password are
+native too. Changing a password also ends every sync token of the account,
+including ones no client has used yet. Seahub handles the attempt that reaches
+the limit, CAPTCHA, account freezing, password reset by mail, two-factor
+login, non-default roles and single sign-on.
 
 The activity feed, notifications, groups, user search, linked devices and the
 user's own profile are native as well (webapi/activities.ts, notifications.ts,
@@ -231,11 +248,15 @@ answer is 500 and Seahub does not repeat the change. Departments,
 organizations, LDAP or custom user search and contact email changes stay on
 Seahub.
 
-Default administrators can list, create, activate and delete system notices
-through the native API. Each request checks the active staff account and the
-default role's permission. Explicit admin roles still go to Seahub. Changing
-or removing the active notice clears Seahub's cached banner. Pages that need
-to render a banner still use Seahub.
+The system admin pages and most admin API calls run in Hono and Go
+(webapi/admin.ts, webapi/admin_users.ts, fileserver/webapi_admin.go). Every
+request checks that the account is active staff at that moment and that its
+admin role allows the call. CSRF checks, sudo mode for pages and the admin log
+work as in Seahub. Actions that may send mail stay on Seahub when a mail server
+is configured. The sudo password page, saving web settings, logs,
+organizations, statistics, and Excel import and export also stay on Seahub.
+Turning on two-factor authentication or terms and conditions returns the whole
+panel to Seahub. Pages that need to render a system notice still use Seahub.
 
 Opening and downloading files while logged in no longer wakes Seahub
 (webapi/files.ts, webapi/zip.ts, fileserver/webapi_files.go). This covers
@@ -296,10 +317,14 @@ python3 tests/docker/check_client.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_links.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_shares.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_public_links.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_protected_links.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_user_calls.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_libraries.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_web.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_accounts.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_signin.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_admin.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_file_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_library_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_auth.py seafile-mc:13.0.32-webapi --idle

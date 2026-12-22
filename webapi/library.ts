@@ -10,7 +10,7 @@ import { ccnet, sameConstance } from "./web";
 // What the web app loads and sets for one library besides its folder listings.
 type Library = {
   constance: string; onlyOffice: boolean | null; snapshotLabels: boolean; resumable: boolean; resetPasswords: boolean;
-  cleanTrash: boolean; restore: boolean; historySetting: boolean;
+  cleanTrash: boolean; restore: boolean; historySetting: boolean; notifier: boolean;
 };
 export type LibrarySettings = Settings & { library?: Library | null };
 type Auth = { user: string; settings: LibrarySettings; library: Library };
@@ -21,7 +21,7 @@ export const V21 = "/api/v2.1/repos/:repo{[0-9a-f-]{36}}/";
 // normalize_file_path and normalize_dir_path without the final slash. Go rejects anything path.Clean would change.
 export const clean = (p: string) => "/" + p.replace(/^\/+|\/+$/g, "");
 export const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
-const STATUS = ["normal", "read-only"];
+export const STATUS = ["normal", "read-only"];
 
 export function libraryTools(app: Hono, sql: SQL, { guard, reply, call }: Helpers) {
   async function begin(c: Context): Promise<Auth> {

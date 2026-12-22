@@ -1,7 +1,8 @@
-"""Export the anonymous share and upload link pages for Hono at Seahub startup.
+"""Export the share and upload link pages for Hono at Seahub startup.
 
 Every value that depends on the link is rendered as a placeholder, then marked
 {{h_name}} or {{j_name}} for the escaping Hono must apply: HTML or escapejs.
+Lines that depend on whether the visitor is logged in become {{who0}}, {{who1}}...
 """
 
 import grp
@@ -11,6 +12,7 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
+from unittest import mock
 
 from django.conf import settings
 from django.contrib.sessions.backends.db import SessionStore
@@ -23,22 +25,62 @@ from django.utils.translation import gettext as _
 from seahub.export_shell import DESKTOP, PLACEHOLDER
 
 # The templates print these inside a script without escapejs.
-HTML_ONLY = ("ext", "modified", "avatar", "download", "err", "repo", "token", "mode", "head")
-TYPES = ("Image", "SVG", "PDF", "Video", "Audio", "Unknown")
+HTML_ONLY = ("ext", "modified", "avatar", "download", "err", "repo", "token", "mode", "head", "photo")
+TYPES = ("Image", "SVG", "PDF", "Video", "Audio", "Unknown", "Text", "Markdown")
+WHO = []  # [anonymous line, logged-in line]
 
 
 def P(name):
     return f"zq{name}qz"
 
 
-def render_page(template, data):
+def render_as(template, data, member=False, staff=False):
     from seahub.auth.models import AnonymousUser
+    from seahub.base import context_processors
+    from seahub.base.accounts import User
+    from seahub.base.templatetags import seahub_tags
 
     request = RequestFactory().get("/")
     request.user, request.session = AnonymousUser(), SessionStore()
+    if member:
+        request.user = User(P("visitor"))
+        request.user.is_staff, request.user.is_active, request.user.role, request.user.admin_role = staff, True, "", ""
+        # The views set it for anonymous visitors only.
+        data = {key: value for key, value in data.items() if key != "logo_path"}
     request.user.org, request.cloud_mode, request.cur_note = None, False, None
     request.is_mobile, request.is_tablet, request.LANGUAGE_CODE = False, False, "en"
-    html = render(request, template, data).content.decode()
+    if not member:
+        return render(request, template, data).content.decode()
+    # The name filters read the cache first, so no profile of the placeholder users is needed.
+    names = {P("visitor"): {"nick": P("nick"), "contact": P("contact")}, P("owner"): {"nick": P("owner")}}
+    prefixes = {seahub_tags.NICKNAME_CACHE_PREFIX: "nick", seahub_tags.CONTACT_CACHE_PREFIX: "contact"}
+    with (
+        mock.patch.object(seahub_tags, "get_profile_cache_key", lambda value, prefix: names[value][prefixes[prefix]]),
+        mock.patch.object(seahub_tags, "cache", SimpleNamespace(get=lambda key: key)),
+        mock.patch.object(context_processors, "api_avatar_url", return_value=(P("photo"), False, None)),
+    ):
+        return render(request, template, data).content.decode()
+
+
+def render_page(template, data):
+    html, member, staff = (mark_page(template, render_as(template, data, *who))
+                           for who in ((), (True,), (True, True)))
+    flag = "isSystemStaff:  %s ,"
+    member = replace_once(member, flag % "false", flag % "{{staff}}")
+    if member != replace_once(staff, flag % "true", flag % "{{staff}}"):
+        raise ValueError("a link page depends on the staff flag: " + template)
+    lines, others = html.split("\n"), member.split("\n")
+    if len(lines) != len(others) or "{{who" in html:
+        raise ValueError("unexpected link template: " + template)
+    for i, pair in enumerate(zip(lines, others)):
+        if pair[0] != pair[1]:
+            if pair not in WHO:
+                WHO.append(pair)
+            lines[i] = "{{who%d}}" % WHO.index(pair)
+    return "\n".join(lines)
+
+
+def mark_page(template, html):
     html, csrf = re.subn(r'csrfToken: "[A-Za-z0-9]{64}"', 'csrfToken: "{{csrf}}"', html)
     if csrf != 1 or html.count(DESKTOP) != 1:
         raise ValueError("unexpected link template: " + template)
@@ -96,7 +138,7 @@ def file_page(kind, can_download, in_folder):
     data = {
         "repo": SimpleNamespace(id=P("repo"), encrypted=False, head_cmmt_id=P("head")), "path": P("path"),
         "file_name": P("name"), "last_modified": P("modified"), "file_size": P("size"), "shared_token": P("token"),
-        "fileext": P("ext"), "raw_path": P("raw"), "shared_by": P("owner"), "err": P("err"), "file_content": "",
+        "fileext": P("ext"), "raw_path": P("raw"), "shared_by": P("owner"), "err": P("err"), "file_content": P("content"),
         "filetype": kind, "traffic_over_limit": False,
         "permissions": {"can_download": can_download, "can_edit": False}, "enable_watermark": views.ENABLE_WATERMARK,
         "file_share_link": P("url"), "desc_for_ogp": _("Share link for %s.") % P("name"),
@@ -107,6 +149,23 @@ def file_page(kind, can_download, in_folder):
         return render_page("shared_file_view_react.html", {**data, "shared_file_download_url": P("download")})
     return render_page("shared_file_view_react.html", {
         **data, "zipped": [(P("crumb"), P("crumbpath"))], "img_prev": P("prev"), "img_next": P("next")})
+
+
+def password_page(member):
+    """share_access_validation.html, which Seahub renders with a different action for each view."""
+    template = "share_access_validation.html"
+
+    def form(**data):
+        html = render_as(template, {"token": "a1b2", "view_name": "view_shared_dir", **data}, member)
+        return replace_once(html, r'(?<=name="csrfmiddlewaretoken" value=")[A-Za-z0-9]{64}(?=")', "{{csrf}}")
+
+    error = '\n    <p class="error">' + P("err") + "</p>\n    "
+    html = form(err_msg=P("err"))
+    if html.count(error) != 1 or html.replace(error, "") != form(err_msg="") or P("photo") in html:
+        raise ValueError("unexpected password template")
+    html = replace_once(html.replace(error, "{{error}}"), 'action="/d/a1b2/"', 'action="{{h_action}}"')
+    html = replace_once(html, 'value="a1b2"', 'value="{{h_token}}"')
+    return replace_once(html, re.escape(DESKTOP), "{{viewport}}")
 
 
 def logo():
@@ -163,6 +222,7 @@ def write_public():
         kinds = file_kinds()
         with translation.override("en"):
             pages = {"folder": folder_page(max_upload), "upload": upload_page(max_upload)}
+            passwords = {"anonymous": password_page(False), "member": password_page(True)}
             for kind in TYPES:
                 for can_download in (True, False):
                     for in_folder in (True, False):
@@ -174,7 +234,7 @@ def write_public():
             if name.endswith(" true"):
                 pages[name] = replace_once(pages[name], re.escape(crumb), "{{crumbs}}")
         values.update({
-            "pages": pages, "crumb": crumb, "kinds": kinds, "icons": FILEEXT_ICON_MAP, "maxUpload": max_upload,
+            "pages": {**pages, **passwords}, "who": WHO, "loginUrl": settings.LOGIN_URL, "crumb": crumb, "kinds": kinds, "icons": FILEEXT_ICON_MAP, "maxUpload": max_upload,
             "previewMax": settings.FILE_PREVIEW_MAX_SIZE, "custom": custom_images(),
             "thumbnailSizes": {"list": settings.THUMBNAIL_DEFAULT_SIZE, "grid": settings.THUMBNAIL_SIZE_FOR_GRID},
             "thumbnailTypes": ["Image", *(["Video"] if settings.ENABLE_VIDEO_THUMBNAIL else []),

@@ -12,7 +12,7 @@ import { cookies, englishOnly, readWeb, sameConstance, sessionUser, viewport } f
 export type LogoutPage = { html: string; anonymous: string[]; session: string; custom: Record<string, boolean> };
 type Rules = {
   addGroup: Record<string, boolean>; addressBook: Record<string, boolean>;
-  systemNotices: boolean; members: boolean; search: boolean; profile: boolean;
+  members: boolean; search: boolean; profile: boolean;
 };
 
 // Written by export_accounts.py, or null when Seahub has to answer.
@@ -43,63 +43,25 @@ export async function forgetCached(settings: unknown, names: string[]) {
   return forget;
 }
 
-const PLATFORMS = ["windows", "linux", "mac", "android", "ios"];
+export const PLATFORMS = ["windows", "linux", "mac", "android", "ios"];
+
+// do_unlink_device. `clear` removes the sync tokens of a desktop client in Go, before its row changes.
+export async function unlinkDevice(sql: SQL, user: string, data: (key: string) => string | undefined, clear: (device: string) => Promise<unknown>, other?: () => Promise<unknown>) {
+  const platform = data("platform") ?? "", device = data("device_id") ?? "";
+  const desktop = PLATFORMS.indexOf(platform) < 3;
+  if (!PLATFORMS.includes(platform) || !(desktop ? /^[0-9a-z]{40}$/ : /^[\w-]{1,40}$/).test(device)) fallback();
+  await (desktop ? clear(device) : other?.());
+  await finish(data("wipe_device") === "true" ?
+    sql`UPDATE api2_tokenv2 SET wiped_at=UTC_TIMESTAMP(6), last_accessed=UTC_TIMESTAMP(6)
+      WHERE user=${user} AND platform=${platform} AND device_id=${device}` :
+    sql`DELETE FROM api2_tokenv2 WHERE user=${user} AND platform=${platform} AND device_id=${device}`);
+}
 
 export function accountsRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers) {
   const begin = async (c: Context) => {
     const { user, settings } = await guard(c);
     return { user, settings: settings as Settings, rules: accountSettings(settings) };
   };
-
-  // IsAdminUser + other_permission(). Custom admin roles stay with Seahub.
-  const notices = "/api/v2.1/admin/sys-notifications/";
-  async function admin(c: Context) {
-    const { user, settings, rules } = await begin(c);
-    const ccnet = process.env.SEAFILE_MYSQL_DB_CCNET_DB_NAME || "ccnet_db";
-    if (!rules.systemNotices || !(await rpc<{ is_staff: boolean }>("account", user)).is_staff) return fallback();
-    const rows = await sql`SELECT email FROM ${sql(ccnet)}.EmailUser
-      WHERE email=${user} AND is_active=1 AND is_staff=1
-      AND NOT EXISTS (SELECT 1 FROM role_permissions_adminrole WHERE email=${user})`;
-    if (rows.length !== 1 || rows[0].email !== user) return fallback();
-    return settings;
-  }
-
-  app.get(notices, async c => {
-    await admin(c);
-    const rows = await sql`SELECT id, message, \`primary\` AS active FROM notifications_notification ORDER BY id DESC`;
-    return reply(c, { notifications: rows.map(r => ({ id: Number(r.id), msg: r.message, is_current: !!Number(r.active) })) });
-  });
-  app.post(notices, async c => {
-    await admin(c);
-    const msg = (await form(c, true))("msg");
-    if (!msg || [...msg].length > 512) return fallback();
-    const id = await finish(sql.begin(async tx => {
-      await tx`INSERT INTO notifications_notification (message, \`primary\`) VALUES (${msg}, 0)`;
-      const [row] = await tx`SELECT LAST_INSERT_ID() AS id`;
-      return Number(row.id);
-    }));
-    return reply(c, { notification: { id, msg, is_current: false } });
-  });
-  app.on(["PUT", "DELETE"], notices + ":id/", async c => {
-    const settings = await admin(c);
-    const id = Number(c.req.param("id"));
-    if (!Number.isSafeInteger(id) || id <= 0 || c.req.header("Content-Length") && c.req.header("Content-Length") !== "0") return fallback();
-    // Invalidate Seahub's cached banner on both sides of the transaction.
-    const invalidate = await forgetCached(settings, ["CUR_TOPINFO"]);
-    const result = await finish(sql.begin(async tx => {
-      const [row] = await tx`SELECT message FROM notifications_notification WHERE id=${id} FOR UPDATE`;
-      if (!row) return null;
-      if (c.req.method === "DELETE") {
-        await tx`DELETE FROM notifications_notification WHERE id=${id}`;
-        return { success: true };
-      }
-      await tx`UPDATE notifications_notification SET \`primary\`=(id=${id}) WHERE \`primary\`=1 OR id=${id}`;
-      return { notification: { id, msg: row.message, is_current: true } };
-    }));
-    if (!result) return fallback();
-    await finish(invalidate());
-    return reply(c, result);
-  });
 
   // seahub.auth.views.logout. A plain GET logs out in Seahub too, without a CSRF token.
   app.get("/accounts/logout/", async (c: Context) => {
@@ -181,15 +143,7 @@ export function accountsRoutes(app: Hono, sql: SQL, { guard, reply, call }: Help
     const { user } = await begin(c);
     query(c, []);
     const data = await form(c, true);
-    const platform = data("platform") ?? "", device = data("device_id") ?? "";
-    const desktop = PLATFORMS.indexOf(platform) < 3;
-    if (!PLATFORMS.includes(platform) || !(desktop ? /^[0-9a-z]{40}$/ : /^[\w-]{1,40}$/).test(device)) fallback();
-    if (desktop) await call("group", user, { op: "unlink", device });
-    else await rpc("ping", user);
-    await finish(data("wipe_device") === "true" ?
-      sql`UPDATE api2_tokenv2 SET wiped_at=UTC_TIMESTAMP(6), last_accessed=UTC_TIMESTAMP(6)
-        WHERE user=${user} AND platform=${platform} AND device_id=${device}` :
-      sql`DELETE FROM api2_tokenv2 WHERE user=${user} AND platform=${platform} AND device_id=${device}`);
+    await unlinkDevice(sql, user, data, device => call("group", user, { op: "unlink", device }), () => rpc("ping", user));
     return reply(c, { success: true });
   });
 

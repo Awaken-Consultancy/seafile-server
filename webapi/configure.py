@@ -77,8 +77,26 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
+# Internal links, API tokens of a library, file comments and share information (user_calls.ts).
 route += r"""
-    location ~ "^/(api/v2\.1/(activities|sys-user-notifications/unseen)|api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail|thumbnail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
+    location ~ "^/api/v2\.1/(smart-link/|smart-links/[0-9a-f-]{36}/|repos/[0-9a-f-]{36}/(share-info/|repo-api-tokens/([^/]+/)?|file/[0-9a-f-]{36}/comments/([0-9]+/(replies/([0-9]+/)?)?)?))$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+route += r"""
+    location ~ "^/(api/v2\.1/(activities|sys-user-notifications/unseen)|api2/(auth/ping|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail|thumbnail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         client_max_body_size 0;
@@ -117,11 +135,59 @@ route += r"""
 """
 # Logout, groups, user lookup, devices and the own profile (accounts.ts, groups.ts).
 route += r"""
-    location ~ "^/(accounts/logout/|api2/(search-user|devices)/|api/v2\.1/(user|user-list|all-groups|search-group|admin/sys-notifications(/[0-9]+)?)/|api/v2\.1/groups/([0-9]+/((libraries|search-member|members|members/[^/]+)/)?)?)$" {
+    location ~ "^/(accounts/logout/|api2/(search-user|devices)/|api/v2\.1/(user|user-list|all-groups|search-group)/|api/v2\.1/groups/([0-9]+/((libraries|search-member|members|members/[^/]+)/)?)?)$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         set $credentials "$http_authorization|$http_cookie";
         if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+# The system admin panel (admin.ts, admin_users.ts).
+route += r"""
+    location ~ "^/api/v2\.1/admin/(sysinfo|web-settings|devices|sys-notifications(/[0-9]+)?|sys-user-notifications(/[0-9]+)?|(share|upload)-links(/[a-f0-9]+)?|admin-users(/batch)?|user-list|search-user|users(/batch|/[^/]+@[^/]+(/(reset-password|groups|share-links|upload-links|beshared-repos|shared-folders|shared-repos))?)?|(trash-)?libraries(/[0-9a-f-]{36})?|search-library|search-group|groups(/[0-9]+(/libraries(/[0-9a-f-]{36})?|/members(/[^/]+)?)?)?)/$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+# Password change, settings page and what it saves, and login tokens of the desktop client (signin.ts).
+route += r"""
+    location ~ "^/(accounts/password/change/(done/)?|profile/|api2/(account/info|client-login)/|api/v2\.1/(webdav-secret|auth-token-by-session)/)$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+    location ~ "^/(client-login|i18n)/$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        if ($request_method != GET) { return 418; }
+        if ($http_authorization != "") { return 418; }
         proxy_intercept_errors on;
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -161,7 +227,7 @@ route += r"""
         add_header Access-Control-Allow-Origin *;
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
-    location ~ "^/(libraries/|my-libs/(deleted/)?|starred/|shared-libs/|groups/|group/[0-9]+/|activities/(all|mine)/|linked-devices/|share-admin-(libs|folders|share-links|upload-links)/|library/[-0-9a-f]{36}/.*)?$" {
+    location ~ "^/(libraries/|my-libs/(deleted/)?|starred/|shared-libs/|groups/|group/[0-9]+/|activities/(all|mine)/|linked-devices/|share-admin-(libs|folders|share-links|upload-links)/|library/[-0-9a-f]{36}/.*|sys/(?!sudo/).+/)?$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         if ($http_cookie = "") { return 418; }
@@ -179,16 +245,14 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
-# Visitors of plain share and upload links (public.ts). A lost response may follow a counted visit.
+# Visitors of share and upload links (public.ts). A lost response may follow a counted visit.
 route += r"""
-    location ~ "^/(thumbnail/[a-f0-9]+/[0-9]+/.+|(f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload)|upload-links/[a-f0-9]+/upload)/)$" {
+    location ~ "^/(thumbnail/[a-f0-9]+/(create/|[0-9]+/.+)|(f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload(/done)?|save-(file|items)-to-repo)|upload-links/[a-f0-9]+/upload)/)$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
-        if ($request_method != GET) { return 418; }
+        if ($request_method !~ ^(GET|POST)$) { return 418; }
         client_max_body_size 0;
         proxy_intercept_errors on;
-        proxy_pass_request_body off;
-        proxy_set_header Content-Length "";
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_connect_timeout 1s;
@@ -302,6 +366,15 @@ except Exception:
     pathlib.Path("/run/seafile-public/files.json").unlink(missing_ok=True)
     logging.getLogger(__name__).exception("File pages unavailable, using Seahub")
 """)
+    out.write("""
+try:
+    from seahub.export_signin import export_signin
+    export_signin()
+except Exception:
+    import logging, pathlib
+    pathlib.Path("/run/seafile-public/signin.json").unlink(missing_ok=True)
+    logging.getLogger(__name__).exception("Account pages unavailable, using Seahub")
+""")
 
 # Create the directory before seafile.sh starts the Go fileserver. Only
 # the file server can create the socket, and only webapi can connect.
@@ -320,7 +393,7 @@ start_script.write_text(
              grp.getgrnam('webapi').gr_gid)
     os.chmod(native_dir, 0o2750)
     # A restarted container keeps /run: drop the exports until Seahub writes the current settings.
-    for stale in ('settings.json', 'web.json', 'public.json', 'files.json'):
+    for stale in ('settings.json', 'web.json', 'public.json', 'files.json', 'signin.json'):
         if os.path.exists('/run/seafile-public/' + stale):
             os.remove('/run/seafile-public/' + stale)
 """

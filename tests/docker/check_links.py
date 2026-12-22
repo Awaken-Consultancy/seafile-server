@@ -532,7 +532,7 @@ try:
     twin("POST", UPLOAD, link("/日"))
     configure()
     modes = sh("docker", "exec", name, "sh", "-c", "stat -c '%a %n' /run/seafile-public/*.json; grep -c secret /run/seafile-public/settings.json || true").splitlines()
-    assert modes == ["640 /run/seafile-public/files.json", "640 /run/seafile-public/public.json", "644 /run/seafile-public/settings.json", "640 /run/seafile-public/web.json", "0"], modes
+    assert modes == ["640 /run/seafile-public/files.json", "640 /run/seafile-public/public.json", "644 /run/seafile-public/settings.json", "640 /run/seafile-public/signin.json", "640 /run/seafile-public/web.json", "0"], modes
     log.info("link policies match Seahub")
 
     # A link to one folder must never be answered with the link of a similar name.

@@ -25,7 +25,7 @@ export function emailList(text: string) {
 }
 
 // Older groups have seconds here, newer ones microseconds.
-const created = (t: number) => isoTime(t > 2147483647 ? Math.floor(t / 1e6) : t);
+export const created = (t: number) => isoTime(t > 2147483647 ? Math.floor(t / 1e6) : t);
 const brief = (g: Group) => ({ id: g.id, name: g.name, owner: g.owner, created_at: created(g.timestamp) });
 const details = (g: Group) => ({ ...brief(g), parent_group_id: 0, admins: g.admins, group_quota_usage: "" });
 

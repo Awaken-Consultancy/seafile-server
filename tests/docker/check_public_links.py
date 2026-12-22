@@ -301,8 +301,8 @@ try:
     for title in ("root.txt", "root.md", "root.docx"):
         parity(f"/f/{single[title]}/?dl=1", 302)
         parity(f"/f/{single[title]}/?raw=1", 302)
-        falls_back(f"/f/{single[title]}/", 200)
-        falls_back(f"/d/{root}/files/?p=/{title}", 200)
+        for path in (f"/f/{single[title]}/", f"/d/{root}/files/?p=/{title}"):
+            (falls_back if title == "root.docx" else parity)(path, 200)
     log.info("file pages and redirects match")
 
     # An oversized image and an unknown type of a view-only link hide every address.
@@ -366,7 +366,8 @@ try:
         falls_back(path.format(variant(token, expire_date=past)))
         falls_back(path.format(variant(token, password="'pbkdf2$x'")))
         if token != drop:
-            falls_back(path.format(variant(token, user_scope="'specific_users'")))
+            # Pages send an anonymous visitor to the login page.
+            (falls_back if path.startswith("/api/") else parity)(path.format(variant(token, user_scope="'specific_users'")), 403 if path.startswith("/api/") else 302)
             falls_back(path.format(variant(token, user_scope="'specific_emails'", authed_details="'{}'")))
             falls_back(path.format(variant(token, permission="'edit_download'")))
         falls_back(path.format("0123456789abcdef0123"))

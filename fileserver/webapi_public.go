@@ -13,20 +13,28 @@ import (
 	"github.com/haiwen/seafile-server/fileserver/utils"
 )
 
-// The visitor side of plain public links. The TypeScript process has already
-// read the link row (no password, no scope, not expired); this repeats
+// The visitor side of public links. The TypeScript process has already read
+// the link row and checked password, scope and expiry; this repeats
 // Seahub's library checks as the user who created the link.
 type publicRequest struct {
 	User     string
 	Repo     string
 	Link     string // the shared path, without a trailing slash
 	Path     string // what the visitor asks for, relative to Link
-	Kind     string // page, list, file or thumbnail
+	Kind     string // page, list, file, thumbnail, done-file or done-dir
 	Size     int    // requested thumbnail size
 	Token    string // view, download-link or upload-link
 	Siblings bool
+	Text     float64 // the largest text file to return, 0 for none
+	Visitor  string  // the logged-in visitor, if any
+	Bytes    uint64  // content read for the page
 	IP       string
 	Agent    string
+	// Saving to a library of the visitor: entries of Path, or the linked file when there are none.
+	Names   []string
+	Single  bool
+	DstRepo string
+	Dst     string
 }
 
 func servePublic(w http.ResponseWriter, r *http.Request) {
@@ -34,8 +42,17 @@ func servePublic(w http.ResponseWriter, r *http.Request) {
 	var out any = true
 	err := errUnsupported
 	if r.Method == "POST" && json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&q) == nil {
-		if r.URL.Path == "/public-audit" {
-			auditPublic(q.Repo, q.Path, q.IP, q.Agent)
+		if r.URL.Path == "/public-save" {
+			out, err = publicSave(r.Context(), q)
+		} else if r.URL.Path == "/public-audit" {
+			if q.Bytes > 0 {
+				if repo, e := plainRepo(q.Repo); e == nil {
+					sendStatisticMsg(repo["store-id"].(string), "", "web-file-download", q.Bytes)
+				}
+			}
+			if q.Path != "" {
+				auditPublic(q.Visitor, q.Repo, q.Path, q.IP, q.Agent)
+			}
 			err = nil
 		} else {
 			out, err = webPublic(r.Context(), q)
@@ -44,9 +61,9 @@ func servePublic(w http.ResponseWriter, r *http.Request) {
 	replyWebWrite(w, out, err)
 }
 
-// auditPublic mirrors send_file_access_msg for a visitor, who has no user name.
-func auditPublic(repo, file, ip, agent string) {
-	event, _ := json.Marshal(map[string]string{"msg_type": "file-download-share-link", "user_name": "",
+// auditPublic mirrors send_file_access_msg. An anonymous visitor has no user name.
+func auditPublic(visitor, repo, file, ip, agent string) {
+	event, _ := json.Marshal(map[string]string{"msg_type": "file-download-share-link", "user_name": visitor,
 		"ip": ip, "user_agent": agent, "repo_id": repo, "file_path": file})
 	_, _ = rpcclient.Call("publish_event", "seahub.audit", string(event))
 }
@@ -83,7 +100,7 @@ func webPublic(ctx context.Context, q publicRequest) (any, error) {
 		return nil, errUnsupported
 	}
 	folder, method := real, "seafile_get_dir_id_by_path"
-	if q.Kind == "file" || q.Kind == "thumbnail" {
+	if q.Kind == "file" || q.Kind == "thumbnail" || q.Kind == "done-file" {
 		folder, method = path.Dir(real), "seafile_get_file_id_by_path"
 	}
 	// Seahub checks the library root only; the folder check is stricter.
@@ -115,6 +132,10 @@ func webPublic(ctx context.Context, q publicRequest) (any, error) {
 		if out["max"], err = call("get_server_config_int", "fileserver", "max_upload_size"); err != nil {
 			return nil, err
 		}
+	case "done-file", "done-dir":
+		if err := requireRW(q.Repo, q.User, q.Link); err != nil {
+			return nil, err
+		}
 	case "list":
 		if out["entries"], err = publicEntries(ctx, q.Repo, id); err != nil {
 			return nil, err
@@ -130,6 +151,12 @@ func webPublic(ctx context.Context, q publicRequest) (any, error) {
 		}
 		if out["size"], err = call("seafile_get_file_size", repo["store-id"], 1, id); err != nil {
 			return nil, err
+		}
+		if size, ok := out["size"].(float64); q.Text > 0 && ok && size <= q.Text {
+			store, _ := repo["store-id"].(string)
+			if out["text"], err = textContent(store, id); err != nil {
+				return nil, err
+			}
 		}
 		if q.Siblings {
 			dir, err := call("seafile_get_dir_id_by_path", q.Repo, folder)
@@ -192,9 +219,67 @@ func publicEntries(ctx context.Context, repo string, dir any) ([]map[string]any,
 	}
 }
 
+// publicSave copies shared entries as the visitor. The link's owner must still
+// be allowed to read them, and the visitor to write to the target.
+func publicSave(ctx context.Context, q publicRequest) (any, error) {
+	call := rpcclient.Call
+	src, ok := publicPath(q.Link, q.Path)
+	shared := publicRequest{User: q.User, Repo: q.Repo, Link: q.Link, Path: q.Path, Kind: "list"}
+	if len(q.Names) == 0 {
+		src, shared.Kind, q.Names = path.Dir(q.Link), "file", []string{path.Base(q.Link)}
+	}
+	if !ok || !utils.IsValidUUID(q.DstRepo) || !cleanPath(q.Dst) || !cleanPath(src) || !cleanNames(q.Names) || len(q.Names) > 1000 ||
+		q.Visitor == "" || (q.Repo == q.DstRepo && inside(q.Dst, src, q.Names)) {
+		return nil, errUnsupported
+	}
+	raw, err := webPublic(ctx, shared)
+	if err != nil {
+		return nil, err
+	}
+	if shared.Kind == "list" {
+		known := map[any]bool{}
+		for _, entry := range raw.(map[string]any)["entries"].([]map[string]any) {
+			known[entry["name"]] = true
+		}
+		for _, name := range q.Names {
+			if !known[name] {
+				return nil, errUnsupported
+			}
+		}
+	}
+	if _, err := webRead(ctx, "/ping", webRequest{User: q.Visitor}); err != nil {
+		return nil, err
+	}
+	repo, err := plainRepo(q.DstRepo)
+	if err != nil || repo["is-virtual"] != false || !objectID("seafile_get_dir_id_by_path", q.DstRepo, q.Dst) ||
+		requireRW(q.DstRepo, q.Visitor, q.Dst) != nil {
+		return nil, errUnsupported
+	}
+	names, progress := q.Names, 1
+	if q.Single {
+		name, err := uniqueName(q.DstRepo, q.Dst, names[0])
+		if err != nil || len(name) > 255 {
+			return nil, errUnsupported
+		}
+		names, progress = []string{name}, 0
+	}
+	from, _ := json.Marshal(q.Names)
+	to, _ := json.Marshal(names)
+	if ctx.Err() != nil {
+		return nil, errWriteFailed
+	}
+	raw, err = call("seafile_copy_file", q.Repo, src, string(from), q.DstRepo, q.Dst, string(to), q.Visitor, progress, 0)
+	result, ok := raw.(map[string]any)
+	if err != nil || !ok {
+		return nil, errWriteFailed
+	}
+	id, _ := result["task-id"].(string)
+	return map[string]any{"background": result["background"] == true, "task": id}, nil
+}
+
 var publicClient = http.Client{Timeout: 2 * time.Second}
 
-// publicLinkInfo answers queryShareLinkInfo for a plain file link without
+// publicLinkInfo answers queryShareLinkInfo for a file link without
 // Seahub, or returns nil to ask Seahub as before.
 func publicLinkInfo(token, cookie, ip, agent string) *ShareLinkInfo {
 	if _, err := os.Stat("/opt/webapi/server.js"); err != nil {
@@ -212,7 +297,7 @@ func publicLinkInfo(token, cookie, ip, agent string) *ShareLinkInfo {
 		return nil
 	}
 	defer rsp.Body.Close()
-	var link struct{ User, Repo, Path string }
+	var link struct{ User, Repo, Path, Visitor string }
 	if rsp.StatusCode != 200 || json.NewDecoder(rsp.Body).Decode(&link) != nil {
 		return nil
 	}
@@ -222,6 +307,6 @@ func publicLinkInfo(token, cookie, ip, agent string) *ShareLinkInfo {
 	if agent == "" {
 		agent = "Seafile Server" // What Seahub records: the agent of the file server's own request.
 	}
-	auditPublic(link.Repo, link.Path, ip, agent)
+	auditPublic(link.Visitor, link.Repo, link.Path, ip, agent)
 	return &ShareLinkInfo{RepoID: link.Repo, FilePath: link.Path, ShareType: "f"}
 }

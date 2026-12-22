@@ -53,23 +53,27 @@ def constance_hash():
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def render_shell(staff):
+def render_shell(staff, admin_role=""):
+    """The web app, or the admin panel as an admin of that role sees it."""
     from seahub import views
     from seahub.base.accounts import User
     from seahub.options.models import UserOptions
 
     user = User(PLACEHOLDER)
-    user.is_staff, user.is_active, user.role, user.admin_role = staff, True, "", ""
+    user.is_staff, user.is_active, user.role, user.admin_role = staff, True, "", admin_role
     user.enc_password, user.source, user.org = "!", "DB", None
     request = RequestFactory().get("/libraries/")
     request.user, request.session = user, SessionStore()
     request.cloud_mode, request.is_mobile, request.is_tablet, request.cur_note = False, False, False, None
     request.LANGUAGE_CODE = "en"
+    if admin_role:
+        from seahub.views.sysadmin import sysadmin_react_fake_view
+        request.session["sudo_expire_ts"] = float("inf")
     # Never create the guide library for the placeholder account.
     with translation.override("en"), mock.patch.object(
         UserOptions.objects, "is_user_guide_enabled", return_value=False
     ):
-        html = views.react_fake_view(request).content.decode()
+        html = (sysadmin_react_fake_view if admin_role else views.react_fake_view)(request).content.decode()
     html, csrf = re.subn(r'csrfToken: "[A-Za-z0-9]{64}"', 'csrfToken: "{{csrf}}"', html)
     replacements = (
         (f'username: "{PLACEHOLDER}"', 'username: "{{username}}"'),
@@ -133,6 +137,7 @@ def export_shell():
 def write_shell():
     from constance import config
     from seahub.export_accounts import export_logout
+    from seahub.export_admin import export_admin
     from seahub.export_login import export_login
     from seahub.export_session import export_session
     from seahub.onlyoffice.settings import ONLYOFFICE_DESKTOP_EDITOR_HTTP_USER_AGENT
@@ -196,6 +201,7 @@ def write_shell():
         "session": export_session() if ready else None,
         "login": export_login() if ready else None,
         "logout": export_logout() if ready else None,
+        "admin": export_admin(render_shell) if ready else None,
         "shell": {"false": render_shell(False), "true": render_shell(True)} if ready else None,
     }
     dest.parent.mkdir(parents=True, exist_ok=True)

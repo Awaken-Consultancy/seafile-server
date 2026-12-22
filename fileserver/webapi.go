@@ -83,7 +83,7 @@ type webRequest struct {
 
 func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/public", "/public-audit":
+	case "/public", "/public-audit", "/public-save":
 		servePublic(w, r)
 		return
 	case "/file-token", "/file-page", "/file-opened", "/zip", "/public-zip":
@@ -104,8 +104,14 @@ func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 	case "/w/group":
 		serveWebGroups(w, r)
 		return
+	case "/w/password":
+		serveWebPassword(w, r)
+		return
 	case "/w/library":
 		serveWebLibrary(w, r)
+		return
+	case "/w/admin":
+		serveWebAdmin(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/w/") {

@@ -149,6 +149,13 @@ try:
 
     assert private(0)["total_count"] == 0
     assert private(1)["total_count"] == batch[1]["total_count"]
+    # A killed process leaves its socket behind and must still come back.
+    sh("docker", "exec", server.name + "-seafile", "pkill", "-KILL", "-x", "bun")
+    wait_until(
+        "restart after a kill",
+        lambda: private(1)["total_count"] == batch[1]["total_count"],
+        timeout=30,
+    )
     sh("docker", "exec", server.name + "-seafile", "sv", "down", "/etc/service/webapi")
     assert discovery == server.api("GET", "/api2/server-info/", auth=False)
     reference = measure(None)

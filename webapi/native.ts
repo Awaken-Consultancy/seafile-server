@@ -83,7 +83,7 @@ export async function touchDevice(sql: SQL, c: Context, token: { user: string; r
 }
 
 type Quota = { total: number; usage: number; is_staff: boolean };
-async function account(sql: SQL, user: string, settings: Settings) {
+export async function account(sql: SQL, user: string, settings: Settings) {
   const quota = await rpc<Quota>("account", user);
   if (!Number.isSafeInteger(quota.total) || !Number.isSafeInteger(quota.usage)) return null;
   const rows = await sql`
