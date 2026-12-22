@@ -155,13 +155,16 @@ def main():
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sys.path.insert(0, a.harness)
-    from run import Server, teardown
+    from run import Server, teardown, wait_until
 
     run_id = secrets.token_hex(4)
     srv = Server(a.image, run_id, "container", {"ENABLE_GO_FILESERVER": "true"} if a.go_fileserver else None)
     results = {}
     try:
         srv.start()
+        # Native token login can succeed before the admin endpoints are ready.
+        wait_until("Seahub login page", lambda: srv.api("GET", "/accounts/login/", auth=False, raw=True),
+                   timeout=120, interval=1)
         checks = Checks(srv)
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
                      "upload_survives_disconnect", "gc_removes_deleted_library", "filehistory_index"):
