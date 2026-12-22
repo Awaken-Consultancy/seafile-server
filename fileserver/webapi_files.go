@@ -169,8 +169,13 @@ func webFilePage(ctx context.Context, q fileRequest) (any, error) {
 		return nil, err
 	}
 	call, store := rpcclient.Call, repo["store-id"].(string)
-	owner, err := call("seafile_get_repo_owner", q.Repo)
-	if s, _ := owner.(string); err != nil || s == "" || strings.Contains(s, "@seafile_group") {
+	rawOwner, err := call("seafile_get_repo_owner", q.Repo)
+	owner, _ := rawOwner.(string)
+	if err != nil || owner == "" {
+		return nil, errUnsupported
+	}
+	_, staff, err := departmentOwner(owner, q.User)
+	if err != nil {
 		return nil, errUnsupported
 	}
 	size, err := call("seafile_get_file_size", store, 1, id)
@@ -191,8 +196,8 @@ func webFilePage(ctx context.Context, q fileRequest) (any, error) {
 	if err != nil || entry == nil || entry["obj-id"] != id {
 		return nil, errUnsupported
 	}
-	out := map[string]any{"name": repo["name"], "perm": perm, "staff": account["is-staff"] == true, "owned": owner == q.User, "size": size,
-		"mtime": entry["mtime"], "modifier": entry["modifier"], "origin": origin, "real": real}
+	out := map[string]any{"name": repo["name"], "perm": perm, "staff": account["is-staff"] == true, "repoAdmin": staff || owner == q.User, "size": size,
+		"head": repo["head-cmmt-id"], "mtime": entry["mtime"], "modifier": entry["modifier"], "origin": origin, "real": real}
 	if q.Siblings {
 		dir, err := call("seafile_get_dir_id_by_path", q.Repo, folder)
 		if err != nil || dir == nil {

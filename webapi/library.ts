@@ -84,14 +84,14 @@ export function libraryRoutes(app: Hono, sql: SQL, helpers: Helpers) {
   read(V21, [], async ({ user, settings, library }, _, c) => {
     const repo = c.req.param("repo")!;
     if (library.onlyOffice === null) fallback();
-    const info = await ask<{ repo: Commit; perm: string; owner: string; admin: boolean; no_quota: boolean; shared: boolean; locked: boolean }>(
+    const info = await ask<{ repo: Commit; perm: string; owner: string; department: string; admin: boolean; no_quota: boolean; shared: boolean; locked: boolean }>(
       "view", user, { repo, ...await admin(repo, user) });
     const r = info.repo;
     if (![r.size, r["file-count"], r["last-modify"]].every(Number.isSafeInteger)) fallback();
     const owner = (await authorNames(sql, [info.owner]))(info.owner);
     const monitored = await sql`SELECT 1 FROM base_usermonitoredrepos WHERE email=${user} AND repo_id=${repo} LIMIT 1`;
     return {
-      repo_id: r.id, repo_name: r.name, repo_type: r["repo-type"], owner_email: info.owner, owner_name: owner.name,
+      repo_id: r.id, repo_name: r.name, repo_type: r["repo-type"], owner_email: info.owner, owner_name: info.department || owner.name,
       owner_contact_email: owner.contact, owner_avatar: await picture(settings, user, info.owner),
       size: r.size, encrypted: r.encrypted, file_count: r["file-count"], permission: info.perm, no_quota: info.no_quota,
       is_admin: info.admin, is_virtual: r["is-virtual"], has_been_shared_out: info.shared, lib_need_decrypt: info.locked,
@@ -426,7 +426,7 @@ async function libraryList(sql: SQL, user: string, settings: Settings, onlyOffic
       const owner = author(email), modifier = author(r["last-modifier"]);
       out.push({
         type, ...(type === "group" ? { group_id: r["group-id"], group_name: r["group-name"] } : {
-          owner_email: email, owner_name: owner.name, owner_contact_email: owner.contact, owner_avatar: pictures.get(email) }),
+          owner_email: email, owner_name: r.department || owner.name, owner_contact_email: r.department ? "" : owner.contact, owner_avatar: pictures.get(email) }),
         repo_id: r.id, repo_name: r.name, last_modified: isoTime(r["last-modify"]), modifier_email: r["last-modifier"],
         modifier_name: modifier.name, modifier_contact_email: modifier.contact, size: r.size, encrypted: r.encrypted,
         permission: type === "mine" ? "rw" : r.permission, starred: starred.has(r.id),

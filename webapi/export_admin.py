@@ -6,7 +6,8 @@ from django.conf import settings
 
 
 def admin_settings(render_shell):
-    from constance import config
+    from constance import config, signals as events
+    from picklefield.fields import get_default_protocol
     from django.db.models import signals
     from registration.signals import user_deleted
     from seahub import settings as defaults, utils
@@ -32,6 +33,15 @@ def admin_settings(render_shell):
         and (profile.NICKNAME_CACHE_PREFIX, profile.CONTACT_CACHE_PREFIX) == ("NICKNAME_", "CONTACT_")
     )
     return {
+        "metrics": settings.SEAFEVENTS_SERVER_URL == "http://127.0.0.1:8889",
+        "statistics": bool(utils.EVENTS_ENABLED and settings.TIME_ZONE in ("UTC", "Etc/UTC")),
+        "sudoPage": render_shell(True, "default_admin", sudo=True),
+        "writeSettings": list(settings.CONSTANCE_CONFIG) if (
+            settings.ENABLE_SETTINGS_VIA_WEB and settings.CONSTANCE_ENABLED and
+            settings.CONSTANCE_DATABASE_CACHE_BACKEND == "default" and
+            not getattr(settings, "CONSTANCE_DATABASE_PREFIX", "") and
+            get_default_protocol() == 2 and not events.config_updated.has_listeners(config)
+        ) else None,
         "sudo": bool(settings.ENABLE_SUDO_MODE),
         "roles": {role: {name: bool(on) for name, on in perms.items()}
                   for role, perms in ENABLED_ADMIN_ROLE_PERMISSIONS.items()},

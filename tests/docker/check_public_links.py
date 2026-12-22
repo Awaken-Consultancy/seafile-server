@@ -302,7 +302,9 @@ try:
         parity(f"/f/{single[title]}/?dl=1", 302)
         parity(f"/f/{single[title]}/?raw=1", 302)
         for path in (f"/f/{single[title]}/", f"/d/{root}/files/?p=/{title}"):
-            (falls_back if title == "root.docx" else parity)(path, 200)
+            parity(path, 200)
+    restricted_doc = variant(single["root.docx"], permission="'view_only'")
+    parity(f"/f/{restricted_doc}/")
     log.info("file pages and redirects match")
 
     # An oversized image and an unknown type of a view-only link hide every address.
@@ -475,6 +477,7 @@ try:
     stopped = "pgrep -f seahub[.]wsgi >/dev/null || echo stopped"
     wait_until("Gunicorn stopped", lambda: shell(stopped, check=False) == "stopped", timeout=25, interval=1)
     assert visit(image_url)[1::2] == ("hono", rendered)
+    assert visit(f"/f/{restricted_doc}/")[:2] == (200, "hono")
     pdf, png = single["root.pdf"], single["root.png"]
     before = counts()
     for path, status in ((f"/d/{root}/", 200), (f"/api/v2.1/share-links/{root}/dirents/", 200), (f"/d/{shared}/", 200),

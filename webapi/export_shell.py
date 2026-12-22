@@ -53,7 +53,7 @@ def constance_hash():
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def render_shell(staff, admin_role=""):
+def render_shell(staff, admin_role="", sudo=False):
     """The web app, or the admin panel as an admin of that role sees it."""
     from seahub import views
     from seahub.base.accounts import User
@@ -73,6 +73,15 @@ def render_shell(staff, admin_role=""):
     with translation.override("en"), mock.patch.object(
         UserOptions.objects, "is_user_guide_enabled", return_value=False
     ):
+        if sudo:
+            from seahub.views.sysadmin import sys_sudo_mode
+            request.META["HTTP_HOST"] = "localhost"
+            html = sys_sudo_mode(request).content.decode()
+            html, count = re.subn(r'name="csrfmiddlewaretoken" value="[A-Za-z0-9]{64}"',
+                                  'name="csrfmiddlewaretoken" value="{{csrf}}"', html)
+            if count != 1 or html.count(DESKTOP) != 1 or PLACEHOLDER in html or "webapishell" in html:
+                return None
+            return html.replace(DESKTOP, "{{viewport}}")
         html = (sysadmin_react_fake_view if admin_role else views.react_fake_view)(request).content.decode()
     html, csrf = re.subn(r'csrfToken: "[A-Za-z0-9]{64}"', 'csrfToken: "{{csrf}}"', html)
     replacements = (

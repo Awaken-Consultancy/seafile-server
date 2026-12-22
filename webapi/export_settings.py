@@ -174,6 +174,8 @@ def library_view_settings(activity):
 
 
 def export_settings():
+    from seahub.views import file as views
+
     dest = Path("/run/seafile-public/settings.json")
     flags = ("DISABLE_SYNC_WITH_ANY_FOLDER", "CLIENT_SSO_VIA_LOCAL_BROWSER")
     prefix = getattr(settings, "CONSTANCE_DATABASE_PREFIX", "")
@@ -201,6 +203,8 @@ def export_settings():
         "viewOrg": not settings.CLOUD_MODE
         and get_enabled_role_permissions_by_role()["can_view_org"],
         "textExtensions": text,
+        "officeDisabled": not (views.ENABLE_MULTIPLE_OFFICE_SUITE or views.ENABLE_OFFICE_WEB_APP
+                               or views.ENABLE_OFFICE_WEB_APP_EDIT or views.ENABLE_ONLYOFFICE),
         "textKey": prefix + "TEXT_PREVIEW_EXT",
         "previewMax": settings.FILE_PREVIEW_MAX_SIZE,
         "fileServerRoot": settings.FILE_SERVER_ROOT,

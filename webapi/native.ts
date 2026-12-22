@@ -13,6 +13,7 @@ export type Settings = {
   libraries?: { activities?: boolean };
   previewMax: number;
   textExtensions: string[];
+  officeDisabled: boolean;
   textKey: string;
   defaultAvatar: string;
   encryptedLibraries: boolean;
@@ -166,7 +167,8 @@ async function fileDetail(sql: SQL, user: string, repo: string, path: string, se
   const dot = name.lastIndexOf(".");
   const ext = dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
   // Keep office-suite, SeaDoc and drawing policies in Seahub.
-  if (["sdoc", "exdraw", "csv", "doc", "docx", "docxf", "oform", "ppt", "pptx",
+  if (ext === "sdoc" || ext === "exdraw") return null;
+  if (!settings.officeDisabled && ["csv", "doc", "docx", "docxf", "oform", "ppt", "pptx",
        "odt", "fodt", "odp", "fodp", "odg", "pages", "xls", "xlsx", "ods", "fods"].includes(ext)) return null;
   const text = settings.textExtensions.includes(ext);
   const markdown = !text && (ext === "md" || ext === "markdown");
@@ -178,21 +180,22 @@ async function fileDetail(sql: SQL, user: string, repo: string, path: string, se
       EXISTS(SELECT 1 FROM avatar_avatar WHERE emailuser=${modifier} AND \`primary\`=1) AS custom_avatar,
       EXISTS(SELECT 1 FROM constance_config WHERE constance_key=${settings.textKey}) AS overridden,
       EXISTS(SELECT 1 FROM base_userstarredfiles WHERE repo_id=${repo} AND path=${path} AND email=${user}) AS starred,
-      EXISTS(SELECT 1 FROM base_userstarredfiles WHERE repo_id=${repo} AND path=${path} AND email<>${user}) AS other_star,
       (SELECT COUNT(*) FROM base_filecomment WHERE uuid_id=m.uuid) AS comments
     FROM (SELECT ${modifier} AS email) u
     LEFT JOIN profile_profile p ON p.user=u.email
     LEFT JOIN tags_fileuuidmap m ON m.repo_id_parent_path_md5=MD5(CONCAT(${repo}, ${parent}))
       AND m.repo_id=${repo} AND m.filename=${name} AND m.is_dir=0 LIMIT 2`;
   const row = rows[0];
-  if (rows.length !== 1 || Number(row.custom_avatar) || Number(row.overridden) || Number(row.other_star)) return null;
+  if (rows.length !== 1 || Number(row.overridden)) return null;
+  const photo = Number(row.custom_avatar) ? await avatar(sql, settings, user, modifier, settings.avatars?.size ?? 0) : null;
+  if (Number(row.custom_avatar) && !photo) return null;
   const contact = row.contact_email || modifier;
   return {
     type: "file", id, name, permission,
     ...(markdown ? { is_draft: false, has_draft: false, draft_file_path: "", draft_id: null } : {}),
     mtime, last_modified: new Date(mtime * 1000).toISOString().slice(0, 19) + "+00:00",
     last_modifier_email: modifier, last_modifier_name: row.nickname?.trim() || contact.split("@")[0],
-    last_modifier_contact_email: contact, last_modifier_avatar: settings.defaultAvatar,
+    last_modifier_contact_email: contact, last_modifier_avatar: photo?.url ?? settings.defaultAvatar,
     size, starred: Boolean(Number(row.starred)), comment_total: Number(row.comments),
     can_edit: (text || markdown) && size <= settings.previewMax,
   };
@@ -297,6 +300,7 @@ export function codePointCompare(x: string, y: string) {
 }
 
 type Library = {
+  department?: string;
   id: string; name: string; size: number; version: number; encrypted: boolean;
   "last-modify": number; "last-modifier": string | null; "head-cmmt-id": string;
   "enc-version": number; salt: string | null; user: string; permission: string;
@@ -349,7 +353,7 @@ export async function libraries(sql: SQL, user: string, query: URLSearchParams,
       return {
         type: "srepo", ...common(r), owner: r.user, owner_name: from.name, owner_nickname: from.name,
         owner_contact_email: from.contact, size_formatted: fileSize(r.size), permission: r.permission,
-        share_type: r["share-type"], group_name: "", is_virtual: r["is-virtual"],
+        share_type: r["share-type"], group_name: r.department ?? "", is_virtual: r["is-virtual"],
         origin_repo_id: r["origin-repo-id"], is_admin: admin.has(r.id),
       };
     }),

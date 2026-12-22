@@ -244,6 +244,19 @@ try:
     assert call("GET", avatar("no-dot@localhost"), bob)[1] == "seahub"
     log.info("default, custom, resized and replaced avatars match")
 
+    # The file details use the modifier's avatar, even for a different reader.
+    set_avatar(admin, 90)
+    reports = library(admin, "Reports")
+    share(admin, reports, "r", username=alice_id)
+    s.upload(reports, "report.xlsx", b"test")
+    detail = f"/api2/repos/{reports}/file/detail/?p=/report.xlsx"
+    assert same(detail, alice)["last_modifier_avatar"] == same(avatar(admin_id), alice)["url"]
+
+    star_twice("POST", alice, STARS, {"repo_id": reports, "path": "/report.xlsx"})
+    assert same(detail, alice)["starred"] is True
+    assert same(detail, admin)["starred"] is False
+    star_twice("DELETE", alice, STARS + f"?repo_id={reports}&path=/report.xlsx")
+
     # Starred items.
     repo, gone, shared = library(admin, "Stärs"), library(admin, "Gone"), library(alice, "Alice shared")
     for folder in ("/dir", "/caf%C3%A9%20x"):

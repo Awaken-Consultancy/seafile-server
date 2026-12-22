@@ -116,7 +116,7 @@ try:
     assert (
         Checks(s).upload(
             repo,
-            [("café.txt", b"nested"), ("notes.md", b"# Test")],
+            [("café.txt", b"nested"), ("notes.md", b"# Test"), ("file.docx", b"x"), ("table.csv", b"a,b")],
             parent_dir="/nested",
         )[0]
         == 200
@@ -167,6 +167,8 @@ try:
         history,
         f"/api2/repos/{repo}/file/detail/?p=/sample",
         f"/api2/repos/{repo}/file/detail/?p=/nested/notes.md",
+        f"/api2/repos/{repo}/file/detail/?p=/nested/file.docx",
+        f"/api2/repos/{repo}/file/detail/?p=/nested/table.csv",
         f"/api2/repos/{repo}/file/detail/?p=/nested/caf%C3%A9.txt",
         f"/api2/repos/{repo}/dir/metadata/",
         f"/api2/repos/{repo}/dir/metadata/?p=/nested/",

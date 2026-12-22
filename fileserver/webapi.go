@@ -254,14 +254,23 @@ func webLibraries(section string, raw, role any) ([]map[string]any, error) {
 		if _, ok := repo["name"].(string); !ok {
 			return nil, errUnsupported
 		}
+		entry := map[string]any{}
 		if section != "mine" {
 			user, ok := repo["user"].(string)
-			// Custom permissions and department libraries need Seahub's own tables.
-			if !ok || strings.Contains(user, "@seafile_group") || (repo["permission"] != "r" && repo["permission"] != "rw") {
+			if strings.Contains(user, "@seafile_group") {
+				if section != "shared" && section != "group" {
+					return nil, errUnsupported
+				}
+				name, _, err := departmentOwner(user, "")
+				if err != nil {
+					return nil, err
+				}
+				entry["department"] = name
+			}
+			if !ok || (repo["permission"] != "r" && repo["permission"] != "rw") {
 				return nil, errUnsupported
 			}
 		}
-		entry := map[string]any{}
 		for _, k := range []string{"id", "name", "version", "last-modify", "last-modifier", "size", "head-cmmt-id", "encrypted", "enc-version", "salt",
 			"user", "permission", "share-type", "group-id", "group-name", "is-virtual", "origin-repo-id", "status"} {
 			entry[k] = repo[k]

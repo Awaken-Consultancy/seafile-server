@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/haiwen/seafile-server/fileserver/utils"
@@ -78,12 +79,22 @@ func webShares(ctx context.Context, q shareRequest) (any, error) {
 	}
 	raw, err = call("seafile_get_repo_owner", q.Repo)
 	owner, _ := raw.(string)
-	// Department libraries have their own API in the web app, and a shared folder its own library.
-	if err != nil || owner == "" || strings.Contains(owner, "@seafile_group") || repo["is-virtual"] != false ||
+	// A shared folder has its own library.
+	if err != nil || owner == "" || repo["is-virtual"] != false ||
 		repo["is-corrupted"] != false || (repo["encrypted"] != false && q.Path != "/") {
 		return nil, errUnsupported
 	}
-	if q.Op != "list" && owner != q.User && (q.OwnerOnly || !sharedAdmin(q)) {
+	department, staff, err := departmentOwner(owner, q.User)
+	if err != nil {
+		return nil, err
+	}
+	if department != "" {
+		// Never treat the ownership row as a share to add, modify or remove.
+		if q.Op == "info" || slices.ContainsFunc(q.Groups, func(id int) bool { return strconv.Itoa(id)+"@seafile_group" == owner }) {
+			return nil, errUnsupported
+		}
+	}
+	if q.Op != "list" && owner != q.User && (q.OwnerOnly || (!staff && !sharedAdmin(q))) {
 		return nil, errUnsupported
 	}
 	if q.Op == "info" { // Seahub asks only for a library admin here.
@@ -101,6 +112,9 @@ func webShares(ctx context.Context, q shareRequest) (any, error) {
 	}
 	if q.Op == "list" {
 		users, groups, err := shareItems(q.Repo, q.Path, owner)
+		if department != "" {
+			groups = slices.DeleteFunc(groups, func(t shareTarget) bool { return strconv.Itoa(t.Group)+"@seafile_group" == owner })
+		}
 		return map[string]any{"users": users, "groups": groups}, err
 	}
 	role, _ := account["role"].(string)

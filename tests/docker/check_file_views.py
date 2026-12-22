@@ -166,6 +166,10 @@ def norm(result, repo, same=False):
     text = re.sub(r"(messages=\w+):[\w-]+:[\w-]+", r"\1", text)  # signed with the time
     text = re.sub(r'"zip_token": ?"[0-9a-f-]{36}"', '"zip_token":"TOKEN"', text)
     if not same:
+        if "commitID: '' || '" in text:
+            head_id = db(f"SELECT commit_id FROM seafile_db.Branch WHERE repo_id='{repo}' AND name='master'")
+            assert head_id and f"commitID: '' || '{head_id}'" in text
+            text = text.replace(head_id, "HEAD")
         text = text.replace(repo, "REPO").replace(repo.replace("-", "\\u002D"), "REPO")
         text = text.replace(a, "ORIGIN").replace(b, "ORIGIN")  # of a shared folder
         text = re.sub(r"(fileUuid: ')[0-9a-f-]{36}", r"\1UUID", text)
@@ -328,7 +332,7 @@ try:
             assert fetch(location(got))[1] == plain.get(title[1:], b"data " + title[8:].encode()), title
             events()
         got = parity("/repo/{}/raw" + q(title), 302)
-        page = falls_back if title.endswith((".docx", ".xlsx", ".sdoc", ".exdraw", "gbk.txt", "latin.txt", ".epub/")) else parity
+        page = falls_back if title.endswith((".sdoc", ".exdraw", "gbk.txt", "latin.txt", ".epub/")) else parity
         got = page(url, 200)
         assert b"<script>alert" not in got[3] and b"{{" not in got[3].replace(b"{{h_token}}", b"").replace(b"{{j_", b"").replace(b"{{csrf}}", b""), title
     assert "'\\u003C/script\\u003E\\u003Cscript\\u003Ealert(1)" in parity("/lib/{}/file/a.txt")[3].decode(), "nickname not escaped"
@@ -621,7 +625,7 @@ try:
     wait_until("Gunicorn stopped", lambda: shell(stopped, check=False) == "stopped", timeout=25, interval=1)
     before = rows(a)
     for path, status in (("/a.txt", 200), ("/late.txt", 200), ("/doc.md", 200), ("/one.pdf", 200), ("/t.svg", 200), ("/pics/only.png", 200),
-                         ("/clip.webm", 200), ("/song.flac", 200), ("/shared/noext", 200), ("/a.txt?dl=1", 302), ("/a.txt?raw=1", 302)):
+                         ("/x.docx", 200), ("/x.xlsx", 200), ("/clip.webm", 200), ("/song.flac", 200), ("/shared/noext", 200), ("/a.txt?dl=1", 302), ("/a.txt?raw=1", 302)):
         got = visit(f"/lib/{a}/file{path}", admin)
         assert got[:2] == (status, "hono"), (path, got[:2])
         if status == 302:

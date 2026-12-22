@@ -532,12 +532,18 @@ try:
         for visitors in (pair(), pair(accounts[other])):
             compare(visitors, api.format(named) + "dirents/", "seahub", 403)
             compare(visitors, f"/api/v2.1/share-link-zip-task/?share_link_token={named}&path=/drop", "seahub", 403)
-            assert visitors[0].fetch(f"/thumbnail/{named}/256/a.png")[1] == "seahub"
+            for token in (named, mailed):
+                got = visitors[0].fetch(f"/thumbnail/{token}/256/a.png")
+                assert got[1] == "seahub" and got[3] == b"", got
+                got = visitors[0].fetch(f"/thumbnail/{token}/create/?path=/a.png")
+                assert got[:2] == (403, "seahub"), got
             compare(visitors, f"/d/{mailed}/", "seahub")
             compare(visitors, api.format(mailed) + "dirents/", "seahub", 403)
         compare(pair(accounts[owner]), f"/d/{mailed}/")
         if password == "NULL":
             compare(pair(accounts[member]), api.format(named) + "dirents/", status=200)
+            for browser in pair(accounts[member]):
+                assert browser.fetch(f"/thumbnail/{named}/256/a.png")[3].startswith(b"\xff\xd8")
             compare(pair(accounts[owner]), api.format(mailed) + "dirents/", status=200)
         else:
             compare(pair(accounts[member]), api.format(named) + "dirents/", "seahub", 403)
@@ -568,7 +574,7 @@ try:
     compare(pair(), f"/f/{texts['code.py']}/?file_enc=gbk", "seahub")
     log.info("text pages match")
 
-    # Creating a thumbnail. Seahub asks nobody for the password here, Hono does not answer without it.
+    # Creating a thumbnail. Both backends require the link password before creating a preview.
     for path in (f"/thumbnail/{folder}/create/?path=/a.png&size=77", f"/thumbnail/{folder}/create/?path={q(chr(47) + 'sub <i>&' + chr(39))}/deep.png",
                  f"/thumbnail/{plain['a.png']}/create/?path=/any%20name.png&size=78"):
         for prepare in (lambda: shell("rm -rf /opt/seafile/seahub-data/thumbnail/*"), None):
@@ -578,7 +584,8 @@ try:
         assert pair()[0].fetch("/" + got)[3].startswith(b"\xff\xd8"), got
     for path in ("path=/../private/x.png", "path=/none.png", "path=", "path=/doc.pdf&size=0", "path=/a.png&size=x", "path=/n%261.txt"):
         compare(pair(), f"/thumbnail/{folder}/create/?{path}", "seahub")
-    assert pair()[0].fetch(f"/thumbnail/{locked_dir}/create/?path=/a.png")[1] == "seahub"
+    assert pair()[0].fetch(f"/thumbnail/{locked_dir}/create/?path=/a.png")[:2] == (403, "seahub")
+    unlocked(locked_dir)[1].fetch(f"/thumbnail/{locked_dir}/create/?path=/a.png")  # only the first one reads the image
     compare(unlocked(locked_dir), f"/thumbnail/{locked_dir}/create/?path=/a.png", status=200)
 
     # The owner's notice of an upload.

@@ -29,6 +29,7 @@ from seahub.export_shell import DESKTOP
 COMMON = ("Image", "SVG", "PDF", "Video", "Audio", "Unknown")
 TEMPLATES = {
     **dict.fromkeys(COMMON, "common_file_view_react.html"), "Text": "text_file_view_react.html",
+    "Document": "document_file_view_react.html", "SpreadSheet": "spreadsheet_file_view_react.html",
     "Markdown": "markdown_file_view_react.html", "Plain": "plain_markdown_file_view_react.html",
 }
 
@@ -57,7 +58,7 @@ def render_page(kind, staff):
     request.cloud_mode, request.is_mobile, request.is_tablet, request.cur_note = False, False, False, None
     request.LANGUAGE_CODE = "en"
     data = {
-        "is_pro": False, "repo": SimpleNamespace(id=P("repo"), name=P("reponame"), encrypted=False),
+        "is_pro": False, "repo": SimpleNamespace(id=P("repo"), name=P("reponame"), head_cmmt_id=P("head"), encrypted=False),
         "is_repo_admin": True, "is_starred": True, "path": P("path"), "parent_dir": P("parent"), "filename": P("name"),
         "file_perm": P("perm"), "highlight_keyword": settings.HIGHLIGHT_KEYWORD, "enable_watermark": views.ENABLE_WATERMARK,
         "share_link_force_use_password": views.SHARE_LINK_FORCE_USE_PASSWORD,
@@ -85,6 +86,7 @@ def render_page(kind, staff):
         mock.patch.object(context_processors, "api_avatar_url", return_value=(P("avatar"), False, None)),
     ):
         html = render(request, TEMPLATES[kind], data).content.decode()
+    html = html.replace("zqpath%27qz", "{{quoted}}")
     html = re.sub(r"zq([a-z]+)(&#x27;|\\u0027|')qz", mark, html)
     html = replace_once(html, re.escape(DESKTOP), "{{viewport}}")
     if kind in ("Markdown", "Plain"):

@@ -49,7 +49,7 @@ jobs:
           image=seafile-mc:13.0.32-webapi
           python3 tests/docker/check_native.py "$image" --idle
           python3 tests/docker/check_auth.py "$image" --idle
-          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin file_views library_views; do
+          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments file_views library_views; do
             python3 "tests/docker/check_${suite}.py" "$image"
           done
       - name: Exercise concurrent transfers against indexed history
@@ -62,3 +62,5 @@ jobs:
             docker tag seafile-mc:13.0.32-fork "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done
+          docker tag seafile-mc:13.0.32-webapi "$IMAGE:13.0.32-webapi"
+          docker push "$IMAGE:13.0.32-webapi"

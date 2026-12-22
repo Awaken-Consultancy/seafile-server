@@ -17,8 +17,8 @@ export type Files = {
 };
 type Entry = { name: string; dir: boolean };
 type Info = {
-  name: string; perm: "r" | "rw"; staff: boolean; owned: boolean; size: number; mtime: number; modifier: string;
-  origin: string; real: string; text?: string; token?: string; entries?: Entry[];
+  name: string; perm: "r" | "rw"; staff: boolean; repoAdmin: boolean; size: number; mtime: number; modifier: string;
+  head: string; origin: string; real: string; text?: string; token?: string; entries?: Entry[];
 };
 type C = Context<{ Bindings: Bun.Server<unknown> }>;
 
@@ -118,7 +118,7 @@ export function filesApp(sql: SQL) {
     const read = (args: object) => rpc<Info>("file-page", user, { repo, path, ...args }).catch(fallback);
     let info = await read({});
     if (!Number.isSafeInteger(info.size) || info.size < 0 || !Number.isInteger(info.mtime) || !info.modifier) return fallback();
-    const err = kind === "Unknown" ? "File preview unsupported" :
+    const err = ["Unknown", "Document", "SpreadSheet"].includes(kind!) ? "File preview unsupported" :
       (kind === "Image" || kind === "Text") && info.size > site.previewMax ? site.tooBig : "";
     if (!err && ["Image", "SVG", "Audio", "Text"].includes(kind!)) {
       info = await read(kind === "Text" ? { kind: "text" } : { kind: "raw", siblings: kind === "Image", onetime: kind !== "Audio" });
@@ -138,8 +138,8 @@ export function filesApp(sql: SQL) {
           OR EXISTS(SELECT 1 FROM share_extragroupssharepermission WHERE repo_id=${repo}) AS admins,
         EXISTS(SELECT 1 FROM notifications_notification WHERE \`primary\`=1) AS note
       FROM (SELECT ${user} AS email) u LEFT JOIN profile_profile p ON p.user=u.email LIMIT 2`;
-    // Seahub deletes duplicate stars. Only the owner is an administrator without a row in these tables.
-    if (Number(row.stars) > 1 || Number(row.note) || (!info.owned && Number(row.admins))) return fallback();
+    // Seahub deletes duplicate stars. Share administrators may have additional rights.
+    if (Number(row.stars) > 1 || Number(row.note) || (!info.repoAdmin && Number(row.admins))) return fallback();
     const uuids = await sql`SELECT uuid FROM tags_fileuuidmap
       WHERE repo_id_parent_path_md5=${md5} AND filename=${base(info.real)} AND NOT is_dir`;
     // An uploaded logo changes the page without a restart.
@@ -153,10 +153,10 @@ export function filesApp(sql: SQL) {
     const contact = row.contact_email || user;
     const page = fill(html, {
       csrf: maskCsrf(csrf), viewport: viewport(c.req.header("User-Agent"), c.req.header("Accept")),
-      staff: String(info.staff), starred: String(Number(row.stars) === 1), repoadmin: String(info.owned),
+      staff: String(info.staff), starred: String(Number(row.stars) === 1), repoadmin: String(info.repoAdmin),
       canedit: String(!err && kind === "Text" && info.perm === "rw"),
       username: user, contact, nick: row.nickname?.trim() || contact.split("@")[0], avatar: photo.url,
-      repo, reponame: info.name, path, parent, name, perm: info.perm, ext, err, mode,
+      repo, reponame: info.name, head: info.head, quoted: pyQuote(path), path, parent, name, perm: info.perm, ext, err, mode,
       modifier: info.modifier, editor: (await authorNames(sql, [info.modifier]))(info.modifier).name, modified: String(info.mtime),
       uuid: id.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-"), download: permanent,
       raw: info.token ? `${root}/files/${info.token}/${pyQuote(name)}` : ["PDF", "Video", "Markdown", "Plain"].includes(kind!) ? permanent : "",

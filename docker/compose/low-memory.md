@@ -9,6 +9,9 @@ docker build -f docker/Dockerfile -t seafile-mc:13.0.32-fork .
 docker build -t seafile-mc:13.0.32-webapi webapi
 ```
 
+CI publishes both tested images for amd64 as
+ghcr.io/hanzhi227/seafile-mc:13.0.32-fork and :13.0.32-webapi.
+
 For the bundled Compose stack, keep low-memory.cnf beside the base Compose
 file. Set SEAFILE_IMAGE to the local tag in the existing environment. Check
 the merged configuration before recreating services during a maintenance
@@ -51,7 +54,7 @@ not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
 This is still a staged migration. 2FA, single sign-on, password reset by mail,
-admin logs and statistics, office viewers, editors, department libraries and
+admin logs, office viewers, editors, department management and
 languages other than English still need Django. Keep Seahub installed,
 including its startup and migration scripts.
 
@@ -103,7 +106,7 @@ and service failures.
 The library list covers owned, shared, group and public libraries with any
 type filter. Go reads each section as the caller, so a revoked share or a
 removed group member disappears from the next response. One library with a
-permission other than r or rw, a department owner or a corrupted state
+permission other than r or rw, an invalid department owner or a corrupted state
 sends the whole request to Seahub, so clients never get a partial list.
 Public libraries also go to Seahub for users with a non-default role.
 
@@ -200,8 +203,9 @@ removing shares, leaving a share, and the lists of what you share. Every
 target is checked before anything changes. Notifications and permission
 audit events match Seahub. Sync clients lose a share withdrawn this way at
 once. The image also patches Seahub so that library admin rights end with the
-share. Unshared admins used to keep some of them. Department libraries,
-custom permissions and public libraries stay on Seahub.
+share. Unshared admins used to keep some of them. Department libraries are
+native for their department admins (tests/docker/check_departments.py).
+Custom permissions and public libraries stay on Seahub.
 
 Anonymous visitors of plain links are served by webapi/public.ts and
 fileserver/webapi_public.go. A plain link has no password or user scope and
@@ -211,8 +215,7 @@ SVG, PDF, video, audio and types without a preview. The link, the web
 settings and the owner's account and permission are read again on every
 request. A visit is counted once: if the counter may have changed, a failure
 is a 500 and Seahub does not repeat it. Image thumbnails and zip downloads of
-plain links are native too. Text and office previews, libraries with file tags and protected links still wake
-Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
+plain links are native too. Libraries with file tags still wake Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
 all public links on Seahub.
 
 Password-protected share and upload links work without Django
@@ -220,7 +223,7 @@ Password-protected share and upload links work without Django
 link stays unlocked for that visitor only, and locks again when its password
 changes. Logged-in visitors, links for specific users, text and Markdown
 previews, upload notices and saving shared files to a library are native too.
-Email verification codes, old password hashes, office previews and refusals
+Email verification codes, old password hashes, configured Office viewers and refusals
 stay on Seahub.
 
 Internal links, library API tokens, file comments and share information are
@@ -228,6 +231,8 @@ native for signed-in users (webapi/user_calls.ts). With the notification
 server on, comment changes stay on Seahub. The image also patches Seahub so
 that file comments can only be reached through the library that holds the file.
 Before this, a member of any library could read and change them by file id.
+It also makes previews of a share link check the link's password and whom the
+link is for, like its pages do.
 
 Browser sign-in and sign-out are native (webapi/login.ts, webapi/session.ts,
 webapi/accounts.ts, webapi/signin.ts, fileserver/webapi_signin.go). Seahub
@@ -244,7 +249,8 @@ The activity feed, notifications, groups, user search, linked devices and the
 user's own profile are native as well (webapi/activities.ts, notifications.ts,
 groups.ts, accounts.ts, fileserver/webapi_groups.go). Group changes write the
 same notifications and audit rows as Seahub. If those rows cannot be saved the
-answer is 500 and Seahub does not repeat the change. Departments,
+answer is 500 and Seahub does not repeat the change. Department members
+and libraries are native. Creating, renaming and deleting departments,
 organizations, LDAP or custom user search and contact email changes stay on
 Seahub.
 
@@ -253,8 +259,9 @@ The system admin pages and most admin API calls run in Hono and Go
 request checks that the account is active staff at that moment and that its
 admin role allows the call. CSRF checks, sudo mode for pages and the admin log
 work as in Seahub. Actions that may send mail stay on Seahub when a mail server
-is configured. The sudo password page, saving web settings, logs,
-organizations, statistics, and Excel import and export also stay on Seahub.
+is configured. The sudo password page, saving web settings and statistics are
+native (webapi/admin_stats.ts). Logs, organizations, and Excel import and
+export stay on Seahub.
 Turning on two-factor authentication or terms and conditions returns the whole
 panel to Seahub. Pages that need to render a system notice still use Seahub.
 
@@ -262,15 +269,21 @@ Opening and downloading files while logged in no longer wakes Seahub
 (webapi/files.ts, webapi/zip.ts, fileserver/webapi_files.go). This covers
 images, SVG, PDF, video, audio, text and Markdown pages, raw and history
 downloads, and zip downloads. The file server checks access again on every
-request. Text files over 4 MiB or not in UTF-8, office documents and encrypted
-libraries open through Seahub.
+request. When no Office editor is configured, document and spreadsheet pages
+show the usual unsupported preview message and permitted download links,
+including on public shares. Configured Office viewers, text files over 4 MiB
+or outside UTF-8, and encrypted libraries still open through Seahub.
+
+File details include the last modifier's cached avatar. Both Hono and the
+patched Seahub report the requesting user's star on a file. Previously, the
+file appeared starred to everyone if anyone in the library starred it.
 
 Around a library, its details, tags, related users, trash and history are
 native (webapi/library.ts, webapi/trash.ts, fileserver/webapi_library.go).
 So are creating and unlocking password-protected libraries, moves and copies
 between unencrypted libraries with progress and cancel, and restoring files,
-folders, libraries and deleted libraries. Department libraries, transfers of
-encrypted libraries or SeaDoc files stay on Seahub. If an administrator
+folders, libraries and deleted libraries. Transfers and permanent trash cleanup of
+department libraries, transfers of encrypted libraries, and SeaDoc files stay on Seahub. If an administrator
 changes a web setting, history limits, trash cleanup and creating encrypted
 libraries return to Seahub until it restarts.
 
@@ -325,6 +338,8 @@ python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_accounts.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_signin.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_admin.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_admin_logs.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_departments.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_file_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_library_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_auth.py seafile-mc:13.0.32-webapi --idle

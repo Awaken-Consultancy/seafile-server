@@ -1,6 +1,7 @@
 import type { Context, Hono } from "hono";
 import type { SQL } from "bun";
 import { people, PLATFORMS, forgetCached, unlinkDevice, whole } from "./accounts";
+import { adminStats } from "./admin_stats";
 import { adminUsers } from "./admin_users";
 import { created, validName } from "./groups";
 import { STATUS } from "./library";
@@ -9,14 +10,15 @@ import { authorNames, fileSize, rpc, type Settings } from "./native";
 import { escapeHtml } from "./public";
 import { activity, finish, forgetLibrary, pyJson, type Helpers } from "./repos";
 import { GROUP, USERNAME } from "./shares";
-import { english, Fallback, fallback, form, isoTime, query, WriteFailed } from "./writes";
+import { english, Fallback, fallback, form, isJson, isoTime, query, WriteFailed } from "./writes";
 import { ccnet, readWeb, sameConstance, seafile } from "./web";
 
 // The system admin panel. route() is the only way to add an endpoint and pages
 // call adminGate() too, so nothing here runs for anybody but staff of now.
 type Permission = "can_view_system_info" | "can_config_system" | "can_manage_library" | "can_manage_user" | "can_update_user" |
-  "can_manage_group" | "other_permission";
+  "can_manage_group" | "other_permission" | "can_view_statistic";
 export type Admin = {
+  statistics: boolean; metrics: boolean; sudoPage?: string; writeSettings?: string[];
   sudo: boolean; roles: Record<string, Partial<Record<Permission, boolean>>>; shell: Record<string, string>; url: string;
   sortUsers: boolean; mail: boolean; editUsers: boolean; deleteUsers: boolean; resetPassword: boolean; forceChange: boolean;
   createRoles: Record<string, boolean>; createLibraries: boolean; members: boolean; webSettings: Record<string, unknown> | null;
@@ -88,6 +90,7 @@ export function adminRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers
   }) as Promise<T>;
 
   adminUsers(route, sql, reply);
+  adminStats(route, sql, reply);
 
   // SysInfo.
   route("GET", "sysinfo/", ["can_view_system_info"], async ({ c, ask }) => {
@@ -107,6 +110,43 @@ export function adminRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers
   route("GET", "web-settings/", ["can_config_system"], async ({ c, admin }) => {
     query(c, []);
     return reply(c, admin.webSettings ?? fallback());
+  });
+
+  // AdminWebSettings.put sends no admin_operation signal. A changed
+  // constance hash hands subsequent requests to Seahub until re-export.
+  route("PUT", "web-settings/", ["can_config_system"], async ({ c, admin, settings }) => {
+    query(c, []);
+    if (!admin.webSettings || !admin.writeSettings) return fallback();
+    const data = isJson(c) ? await c.req.json().catch(fallback) : await c.req.parseBody({ all: true });
+    if (!data || typeof data !== "object" || Array.isArray(data)) return fallback();
+    const values = { ...admin.webSettings }, changes = new Map<string, string>();
+    for (const [key, raw] of Object.entries(data)) {
+      if (!Object.hasOwn(values, key) || !admin.writeSettings.includes(key) || typeof raw !== "string") return fallback();
+      let value: string | number = raw;
+      if (["TEXT_PREVIEW_EXT", "SITE_NAME", "SITE_TITLE", "CUSTOM_CSS"].includes(key)) {
+        if ((!raw && key !== "CUSTOM_CSS") || Buffer.byteLength(raw) > 45000 || /[\uD800-\uDFFF]/u.test(raw)) return fallback();
+      } else {
+        if (!/^[0-9]{1,9}$/.test(raw)) return fallback();
+        value = Number(raw);
+        if (key === "SHARE_LINK_PASSWORD_STRENGTH_LEVEL" && (value < 1 || value > 4)) return fallback();
+      }
+      values[key] = value;
+      changes.set(key, settingValue(value));
+    }
+    if (!changes.size) return fallback();
+    const clear = await forgetCached(settings, [...admin.writeSettings, "autofilled"]);
+    try {
+      await sql.begin(async tx => {
+        for (const [key, encoded] of changes) {
+          await tx`INSERT INTO constance_config (constance_key, value) VALUES (${key}, ${encoded})
+            ON DUPLICATE KEY UPDATE value=VALUES(value)`;
+        }
+      });
+      await clear();
+      return reply(c, values);
+    } catch {
+      throw new WriteFailed();
+    }
   });
 
   // AdminDevices.
@@ -551,4 +591,18 @@ export function adminRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers
       return reply(c, ok);
     });
   }
+}
+
+// picklefield protocol 2. Only an integer or a length-prefixed UTF-8
+// string is emitted. No user text is interpreted as a pickle instruction.
+function settingValue(value: string | number) {
+  if (typeof value === "number") {
+    const bytes = Buffer.alloc(4);
+    bytes.writeInt32LE(value);
+    const [code, size] = value < 256 ? [75, 1] : value < 65536 ? [77, 2] : [74, 4];
+    return Buffer.from([128, 2, code, ...bytes.subarray(0, size), 46]).toString("base64");
+  }
+  const data = Buffer.from(value), prefix = Buffer.from([128, 2, 88, 0, 0, 0, 0]);
+  prefix.writeUInt32LE(data.length, 3);
+  return Buffer.concat([prefix, data, Buffer.from([113, 0, 46])]).toString("base64");
 }

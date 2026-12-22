@@ -135,7 +135,7 @@ route += r"""
 """
 # Logout, groups, user lookup, devices and the own profile (accounts.ts, groups.ts).
 route += r"""
-    location ~ "^/(accounts/logout/|api2/(search-user|devices)/|api/v2\.1/(user|user-list|all-groups|search-group)/|api/v2\.1/groups/([0-9]+/((libraries|search-member|members|members/[^/]+)/)?)?)$" {
+    location ~ "^/(accounts/logout/|api2/(search-user|devices)/|api/v2\.1/(address-book/departments/[0-9]+/members|user|user-list|all-groups|search-group)/|api/v2\.1/groups/([0-9]+/((libraries|search-member|members|members/[^/]+)/)?)?)$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         set $credentials "$http_authorization|$http_cookie";
@@ -152,7 +152,7 @@ route += r"""
 """
 # The system admin panel (admin.ts, admin_users.ts).
 route += r"""
-    location ~ "^/api/v2\.1/admin/(sysinfo|web-settings|devices|sys-notifications(/[0-9]+)?|sys-user-notifications(/[0-9]+)?|(share|upload)-links(/[a-f0-9]+)?|admin-users(/batch)?|user-list|search-user|users(/batch|/[^/]+@[^/]+(/(reset-password|groups|share-links|upload-links|beshared-repos|shared-folders|shared-repos))?)?|(trash-)?libraries(/[0-9a-f-]{36})?|search-library|search-group|groups(/[0-9]+(/libraries(/[0-9a-f-]{36})?|/members(/[^/]+)?)?)?)/$" {
+    location ~ "^/api/v2\.1/admin/(sysinfo|web-settings|statistics/(file-operations|total-storage|active-users|system-traffic|system-user-traffic|system-metrics)|devices|sys-notifications(/[0-9]+)?|sys-user-notifications(/[0-9]+)?|(share|upload)-links(/[a-f0-9]+)?|admin-users(/batch)?|user-list|search-user|users(/batch|/[^/]+@[^/]+(/(reset-password|groups|share-links|upload-links|beshared-repos|shared-folders|shared-repos))?)?|(trash-)?libraries(/[0-9a-f-]{36})?|search-library|search-group|groups(/[0-9]+(/libraries(/[0-9a-f-]{36})?|/members(/[^/]+)?)?)?)/$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         set $credentials "$http_authorization|$http_cookie";
@@ -200,7 +200,7 @@ route += r"""
 """
 # Logged-in web app pages (react_fake_view). Hono renders the exported shell.
 route += r"""
-    location = /accounts/login/ {
+    location ~ "^/(accounts/login|sys/sudo)/$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         if ($request_method !~ ^(GET|POST)$) { return 418; }

@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { passwordKey, type SessionPolicy } from "./session";
-import { loginPage, loginPost, type LoginPage } from "./login";
+import { sudoPage, loginPage, loginPost, type LoginPage } from "./login";
 import type { LogoutPage } from "./accounts";
 import { adminGate, type Admin } from "./admin";
 import { inflateSync } from "node:zlib";
@@ -182,7 +182,7 @@ export const viewport = (agent?: string, accept?: string) => handheld(agent, acc
 // react_fake_view pages without page-specific checks, plus lib_view.
 const SHELL = /^\/(?:|libraries\/|my-libs\/|my-libs\/deleted\/|starred\/|shared-libs\/|groups\/|group\/\d+\/|activities\/(?:all|mine)\/|linked-devices\/|share-admin-(?:libs|folders|share-links|upload-links)\/|library\/[-0-9a-f]{36}\/(?:([^/]+)\/(.*))?)$/;
 
-// sysadmin_react_fake_view pages. The rest of /sys/ (sudo, exports, previews) stays in Seahub.
+// sysadmin_react_fake_view pages. The rest of /sys/ (exports, previews) stays in Seahub.
 const SYS = new RegExp("^/sys/(?:info|statistics/(?:file|storage|user|traffic|reports|metrics)|devices/(?:desktop|mobile|errors)|notifications|" +
   "web-settings|all-libraries|all-wikis|search-libraries|system-library|trash-libraries|libraries/[-0-9a-f]{36}(?:/[^/]+/.*)?|" +
   "groups(?:/\\d+/(?:libraries|members))?|search-groups|departments(?:/\\d+(?:/(?:members|libraries))?)?|" +
@@ -193,6 +193,7 @@ export const isSysPage = (path: string) => SYS.test(path);
 
 export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: object, timeout?: number) => Promise<T>) {
   const app = new Hono<{ Bindings: Bun.Server<unknown> }>();
+  app.on(["GET", "POST"], "/sys/sudo/", c => sudoPage(c, sql));
   app.post("/accounts/login/", c => loginPost(c, sql));
   app.get("*", async c => {
     const fallback = () => c.body(null, 418);

@@ -409,7 +409,7 @@ try:
     db(f"INSERT INTO seafile_db.RepoGroup (repo_id, group_id, user_name, permission) VALUES ('{a}', 77777, '{me}', 'r'), ('{b}', 77777, '{me}', 'r')")
     twin("GET", ITEMS, native=False, changed=True)  # Seahub removes it
     db(f"UPDATE seafile_db.RepoOwner SET owner_id='{staffed}@seafile_group' WHERE repo_id IN ('{a}','{b}')")
-    twin("GET", ITEMS, native=False, who=alice[0])
+    twin("GET", ITEMS, who=alice[0])
     db(f"UPDATE seafile_db.RepoOwner SET owner_id='{me}' WHERE repo_id IN ('{a}','{b}')")
     shared = db(f"SELECT repo_id FROM seafile_db.VirtualRepo WHERE origin_repo='{a}' LIMIT 1")
     assert call("GET", ITEMS.replace("{}", shared))[:2] == (200, "seahub")

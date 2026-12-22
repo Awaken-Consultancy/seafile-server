@@ -326,7 +326,10 @@ def go(who, op, **args):
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logging.getLogger("disposable").setLevel(logging.WARNING)
-try:
+
+
+def checks():
+    global bob, shared_lib
     s.start()
     alice, bob, carol = (user(n) for n in ("alice", "bob", "carol"))
     me = seahub("GET", "/api2/account/info/")["email"]
@@ -476,7 +479,7 @@ try:
         assert page(path, late_web)[2]["Location"] == "/sys/sudo/?next=" + urllib.parse.quote(path)
     same_page("/sys/users/?page=2", late_web, native=False, status=302)
     same_page("/sys/libraries/" + shared_lib + "/%C3%BC/", late_web, native=False, status=302)
-    assert page("/sys/sudo/", late_web)[:2] == (200, "seahub")
+    assert page("/sys/sudo/", late_web)[:2] == (200, "hono")
     # Seahub checks sudo mode for pages only.
     same(ADMIN + "users/", late_web)
     log.info("PAGES: shells, roles, sudo mode and denials match Seahub")
@@ -743,9 +746,14 @@ try:
     assert snapshot() == before
     log.info("Gunicorn stopped, the admin panel still works and still refuses everybody else")
     log.info("ALL PASSED")
-except Exception:
-    lines = sh("sh", "-c", 'docker logs "$1" 2>&1', "sh", name).splitlines()  # Hono logs to stderr
-    log.error("\n".join(line for line in lines if "native" in line or "failed" in line)[-3000:])
-    raise
-finally:
-    teardown(run)
+
+
+if __name__ == "__main__":
+    try:
+        checks()
+    except Exception:
+        lines = sh("sh", "-c", 'docker logs "$1" 2>&1', "sh", name).splitlines()  # Hono logs to stderr
+        log.error("\n".join(line for line in lines if "native" in line or "failed" in line)[-3000:])
+        raise
+    finally:
+        teardown(run)

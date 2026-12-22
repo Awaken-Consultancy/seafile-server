@@ -26,7 +26,7 @@ from seahub.export_shell import DESKTOP, PLACEHOLDER
 
 # The templates print these inside a script without escapejs.
 HTML_ONLY = ("ext", "modified", "avatar", "download", "err", "repo", "token", "mode", "head", "photo")
-TYPES = ("Image", "SVG", "PDF", "Video", "Audio", "Unknown", "Text", "Markdown")
+TYPES = ("Image", "SVG", "PDF", "Video", "Audio", "Unknown", "Document", "SpreadSheet", "Text", "Markdown")
 WHO = []  # [anonymous line, logged-in line]
 
 

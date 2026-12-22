@@ -112,12 +112,52 @@ def patch_comments(source):
                      'from seahub.views import check_folder_permission\nfrom seahub.tags.models import FileUUIDMap\n')
 
 
+def patch_file_detail(source):
+    # The star belongs to the caller, even when several users share a library.
+    old = 'starred_files = UserStarredFiles.objects.filter(repo_id=repo_id,'
+    if source.count(old) != 1:
+        raise ValueError('Unexpected Seahub file detail view')
+    return source.replace(old, old + ' email=request.user.username,')
+
+
+def patch_thumbnails(source):
+    # Previews of a link checked neither whom it is for nor, when created, its password.
+    for old, new in [
+        ('from seahub.share.models import FileShare, check_share_link_common',
+         'from seahub.share.models import FileShare, check_share_link_common, \\\n    check_share_link_access_by_scope'),
+        ("""    password_check_passed, err_msg = check_share_link_common(request, fileshare)
+""", """    if not check_share_link_access_by_scope(request, fileshare):
+        return HttpResponse()
+
+    password_check_passed, err_msg = check_share_link_common(request, fileshare)
+"""),
+        ("""        err_msg = _("Invalid token.")
+        return HttpResponse(json.dumps({"error": err_msg}), status=400,
+                            content_type=content_type)
+""", """        err_msg = _("Invalid token.")
+        return HttpResponse(json.dumps({"error": err_msg}), status=400,
+                            content_type=content_type)
+
+    if not check_share_link_access_by_scope(request, fileshare) or \\
+            not check_share_link_common(request, fileshare)[0]:
+        err_msg = _("Permission denied.")
+        return HttpResponse(json.dumps({"error": err_msg}), status=403,
+                            content_type=content_type)
+"""),
+    ]:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected Seahub thumbnail views')
+        source = source.replace(old, new)
+    return source
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1])
     for name, patch in [('api2/endpoints/file_history.py', patch_history), ('share/utils.py', patch_admin),
                         ('api2/endpoints/shared_repos.py', patch_unshare),
                         ('api2/endpoints/internal_api.py', patch_link_access),
-                        ('api2/endpoints/file_comments.py', patch_comments)]:
+                        ('api2/endpoints/file_comments.py', patch_comments),
+                        ('api2/views.py', patch_file_detail), ('thumbnail/views.py', patch_thumbnails)]:
         path = root / name
         patched = patch(path.read_text())
         compile(patched, str(path), 'exec')

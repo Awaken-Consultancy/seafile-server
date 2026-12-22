@@ -27,7 +27,7 @@ func TestWebLibraries(t *testing.T) {
 		{"group", map[string]any{"is-corrupted": true}, "", -1},
 		{"shared", map[string]any{"permission": "custom-1"}, "", -1},
 		{"group", map[string]any{"permission": "preview"}, "", -1},
-		{"shared", map[string]any{"user": "3@seafile_group"}, "", -1},
+		{"shared", map[string]any{"user": "bad@seafile_group"}, "", -1},
 		{"shared", map[string]any{"name": nil}, "", -1},
 	} {
 		out, err := webLibraries(c.section, []any{lib(c.change)}, c.role)

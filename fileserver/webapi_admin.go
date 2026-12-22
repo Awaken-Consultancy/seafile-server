@@ -400,7 +400,7 @@ func webAdminRead(q adminRequest) (any, error) {
 		}
 		return map[string]any{"more": more, "groups": out}, nil
 	case "group", "group-libraries":
-		group, err := plainGroup(q.Group)
+		group, err := localGroup(q.Group, true)
 		if err != nil {
 			return nil, err
 		}
@@ -574,7 +574,7 @@ func webAdminWrite(ctx context.Context, q adminRequest) (any, error) {
 		return groupFields(group), nil
 	case "group-rename", "group-transfer", "group-delete", "group-add", "group-check-add", "group-admin", "group-remove":
 		// Seahub acts as the owner of the group, who may be deactivated.
-		group, err := plainGroup(q.Group)
+		group, err := localGroup(q.Group, q.Op == "group-add" || q.Op == "group-check-add" || q.Op == "group-admin" || q.Op == "group-remove")
 		owner, _ := group["creator-name"].(string)
 		if err != nil || (q.Op == "group-remove" && q.Email == owner) {
 			return nil, errUnsupported

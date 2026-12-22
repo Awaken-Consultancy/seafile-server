@@ -436,14 +436,14 @@ try:
     for path, method, form in off:
         refused(method, path, form, who=dave[0], as_json=True)
     db(f"UPDATE ccnet_db.EmailUser SET is_active=1 WHERE email='{dave[1]}'")
-    # A department anywhere in the list sends the whole list to Seahub.
+    # Community Seahub lacks the quota RPC used by group details.
     unit = group("Unit", dave[0], carol)
     db(f"UPDATE ccnet_db.`Group` SET parent_group_id=-1 WHERE group_id={unit}; INSERT INTO ccnet_db.GroupStructure (group_id, path) VALUES ({unit}, '{unit}')")
     for path in (GROUPS, "/api/v2.1/all-groups/", GROUP.replace("{}", str(unit)), MEMBERS.replace("{}", str(unit)), LIBS.replace("{}", str(unit))):
-        same(path, carol[0], native=False, status=None)  # community Seahub answers some of these with a 500
+        same(path, carol[0], native=path.endswith(("members/", "libraries/")), status=None)
     same("/api/v2.1/search-group/?q=unit", carol[0])
     got = call("POST", f"/api/v2.1/groups/{unit}/members/bulk/", {"emails": bob[1]}, dave[0])
-    assert got[1] == "seahub", got
+    assert got[1] == "hono" and got[2]["success"], got
     assert call("DELETE", GROUP.replace("{}", str(unit)), who=dave[0])[1] == "seahub"
     db(f"DELETE FROM ccnet_db.`Group` WHERE group_id={unit}; DELETE FROM ccnet_db.GroupUser WHERE group_id={unit}; DELETE FROM ccnet_db.GroupStructure WHERE group_id={unit}")
     log.info("denials match Seahub")

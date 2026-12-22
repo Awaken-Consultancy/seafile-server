@@ -22,12 +22,12 @@ export const accountSettings = (settings: unknown) => (settings as { accounts?: 
 export const whole = (text: string) => /^[1-9]\d{0,4}$/.test(text) ? Number(text) : fallback();
 
 // get_user_common_info for each user, or a fallback while Seahub has an avatar to render.
-export async function people(sql: SQL, settings: Settings, user: string, emails: string[]) {
+export async function people(sql: SQL, settings: Settings, user: string, emails: string[], size = settings.avatars?.size ?? 0) {
   if (emails.length > 1000) fallback();
   const author = await authorNames(sql, emails);
   const images = new Map<string, string>();
   for (const email of new Set(emails)) {
-    const image = await avatar(sql, settings, user, email, settings.avatars?.size ?? 0) ?? fallback();
+    const image = await avatar(sql, settings, user, email, size) ?? fallback();
     images.set(email, image.url);
   }
   return (email: string) => ({ email, name: author(email).name, contact_email: author(email).contact, avatar_url: images.get(email)! });

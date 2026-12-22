@@ -7,11 +7,11 @@ import { GROUP, USERNAME } from "./shares";
 import { english, fallback, form, isoTime, query } from "./writes";
 
 // Groups of the web app. Go confirms the caller, reads and changes the group.
-// Departments, organizations and every refusal stay in Seahub.
+// Department quota requests, organizations and every refusal stay in Seahub.
 type Group = { id: number; name: string; owner: string; timestamp: number; admins: string[]; repos?: Repo[] };
 type Repo = {
   id: string; name: string; size: number; "last-modified": number; "last-modifier": string | null;
-  encrypted: boolean; permission: string; owner: string;
+  encrypted: boolean; permission: string; owner: string; department: string;
 };
 type Member = { user: string; admin: boolean; owner: boolean; failed?: "missing" | "member" | "error" };
 
@@ -74,7 +74,7 @@ export function groupsRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
       id: r.id, repo_id: r.id, name: r.name, repo_name: r.name, size: r.size, size_formatted: fileSize(r.size),
       mtime: r["last-modified"], mtime_relative: relativeTime(r["last-modified"]), last_modified: isoTime(r["last-modified"]),
       encrypted: r.encrypted, permission: r.permission, owner: r.owner, owner_email: r.owner,
-      owner_name: author(r.owner).name, owner_contact_email: author(r.owner).contact, is_admin: admin(r, g.id, false), ...flags(r),
+      owner_name: r.department || author(r.owner).name, owner_contact_email: r.department ? "" : author(r.owner).contact, is_admin: admin(r, g.id, false), ...flags(r),
     })) })));
   });
   app.get("/api/v2.1/all-groups/", async c => {
@@ -110,11 +110,19 @@ export function groupsRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
       const owner = author(r.owner), modifier = author(r["last-modifier"] ?? ""), time = isoTime(r["last-modified"]);
       return {
         repo_id: r.id, repo_name: r.name, mtime: time, last_modified: time, permission: r.permission, size: r.size,
-        encrypted: r.encrypted, is_admin: admin(r, group, true), owner_email: r.owner, owner_name: owner.name,
-        owner_contact_email: owner.contact, modifier_email: r["last-modifier"], modifier_name: modifier.name,
+        encrypted: r.encrypted, is_admin: admin(r, group, true), owner_email: r.owner, owner_name: r.department || owner.name,
+        owner_contact_email: r.department ? "" : owner.contact, modifier_email: r["last-modifier"], modifier_name: modifier.name,
         modifier_contact_email: modifier.contact, ...flags(r),
       };
     }));
+  });
+
+  app.get("/api/v2.1/address-book/departments/:id/members/", async c => {
+    const { user, settings } = await begin(c);
+    query(c, []);
+    const found = await ask<Member[]>(user, "address-members", { group: id(c) });
+    const info = await people(sql, settings, user, found.map(m => m.user), 80);
+    return reply(c, { members: found.map(m => ({ ...info(m.user), is_admin: m.admin, role: m.admin ? "Admin" : "Member" })) });
   });
 
   // GroupMembers.get, GroupSearchMember.get and GroupMember.get.
@@ -201,8 +209,8 @@ export function groupsRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
     if (!emails) return fallback();
     const render = await members(settings, user, group, emails.map(email => ({ user: email, admin: false, owner: false })));
     // A single address that cannot be added gets an error of its own.
-    if (!bulk && !(await ask<Member[]>(user, "check-add", { group, emails })).every(m => !m.failed)) fallback();
-    const result = await recorded(() => change<Member[]>(user, "add", { group, emails }), async (tx, result) => {
+    if (!bulk && !(await ask<Member[]>(user, "check-add", { group, emails, single: !bulk })).every(m => !m.failed)) fallback();
+    const result = await recorded(() => change<Member[]>(user, "add", { group, emails, single: !bulk }), async (tx, result) => {
       if (!bulk && result[0].failed) throw new Error("group member not added");
       for (const m of result.filter(m => !m.failed || m.failed === "error")) {
         await tx`INSERT INTO notifications_usernotification (to_user, msg_type, detail, timestamp, seen)

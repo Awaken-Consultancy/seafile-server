@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 // Groups, user lookup, devices and logout for webapi. Every answer is for an
 // active caller, and every check precedes the first change. Seahub keeps
-// department and organization groups.
+// organization groups and requests that require the Pro quota API.
 type groupRequest struct {
 	User   string
 	Op     string
@@ -20,6 +21,7 @@ type groupRequest struct {
 	Emails []string
 	Device string
 	Admin  bool
+	Single bool
 	Repos  bool
 	Start  int
 	Limit  int
@@ -82,9 +84,14 @@ func rpcTrue(method string, args ...any) (bool, error) {
 
 // plainGroup returns a group that is neither a department nor owned by an organization.
 func plainGroup(id int) (map[string]any, error) {
+	return localGroup(id, false)
+}
+
+func localGroup(id int, allowDepartment bool) (map[string]any, error) {
 	raw, err := rpcclient.Call("get_group", id)
 	group, ok := raw.(map[string]any)
-	if err != nil || !ok || id <= 0 || group["parent-group-id"] != float64(0) {
+	parent, valid := group["parent-group-id"].(float64)
+	if err != nil || !ok || id <= 0 || !valid || (!allowDepartment && parent != 0) {
 		return nil, errUnsupported
 	}
 	org, err := rpcclient.Call("get_org_id_by_group", id)
@@ -92,6 +99,28 @@ func plainGroup(id int) (map[string]any, error) {
 		return nil, errUnsupported
 	}
 	return group, nil
+}
+
+// A department administrator must be direct staff of this exact group.
+// A child group's members inherit access to its ancestors, not staff rights.
+func departmentOwner(owner, user string) (string, bool, error) {
+	if !strings.Contains(owner, "@seafile_group") {
+		return "", false, nil
+	}
+	id, err := strconv.Atoi(strings.TrimSuffix(owner, "@seafile_group"))
+	if err != nil || owner != strconv.Itoa(id)+"@seafile_group" {
+		return "", false, errUnsupported
+	}
+	g, err := localGroup(id, true)
+	name, _ := g["group-name"].(string)
+	if err != nil || name == "" || g["parent-group-id"] == float64(0) {
+		return "", false, errUnsupported
+	}
+	if user == "" {
+		return name, false, nil
+	}
+	staff, err := rpcTrue("check_group_staff", id, user, 0)
+	return name, staff, err
 }
 
 func groupFields(group map[string]any) map[string]any {
@@ -136,10 +165,14 @@ func groupLibraries(id int) ([]map[string]any, error) {
 		owner, _ := raw.(string)
 		modifier, _ := repo["last-modifier"].(string)
 		name, _ := repo["name"].(string)
-		if err != nil || owner == "" || name == "" || strings.Contains(owner+modifier, "@seafile_group") {
+		if err != nil || owner == "" || name == "" || strings.Contains(modifier, "@seafile_group") {
 			return nil, errUnsupported
 		}
-		entry := map[string]any{"owner": owner}
+		dept, _, err := departmentOwner(owner, "")
+		if err != nil {
+			return nil, err
+		}
+		entry := map[string]any{"owner": owner, "department": dept}
 		for _, k := range []string{"id", "name", "size", "last-modified", "last-modifier", "encrypted", "permission"} {
 			entry[k] = repo[k]
 		}
@@ -230,11 +263,37 @@ func webGroups(ctx context.Context, q groupRequest) (any, error) {
 		return out, nil
 	}
 
-	group, err := plainGroup(q.Group)
+	allowDepartment := false
+	switch q.Op {
+	case "members", "member", "search-member", "libraries", "address-members", "check-add", "add", "admin", "remove":
+		allowDepartment = true
+	}
+	group, err := localGroup(q.Group, allowDepartment)
 	if err != nil {
 		return nil, err
 	}
-	member, err := rpcTrue("is_group_user", q.Group, q.User, 0)
+	if q.Op == "address-members" {
+		// AddressBookDepartmentMembers lists direct members for any signed-in caller.
+		if group["parent-group-id"] == float64(0) {
+			return nil, errUnsupported
+		}
+		found, err := rpcList("get_group_members", q.Group, -1, -1)
+		if err != nil || len(found) > 1000 {
+			return nil, errUnsupported
+		}
+		out := []groupMember{}
+		for _, m := range found {
+			if email, _ := m["user-name"].(string); email != "" {
+				out = append(out, groupMember{User: email, Admin: m["is-staff"] == float64(1)})
+			}
+		}
+		return out, nil
+	}
+	structure := 0
+	if group["parent-group-id"] != float64(0) {
+		structure = 1
+	}
+	member, err := rpcTrue("is_group_user", q.Group, q.User, structure)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +320,10 @@ func webGroups(ctx context.Context, q groupRequest) (any, error) {
 		}
 		return groupLibraries(q.Group)
 	case "members", "search-member", "member":
-		if !member || (q.Op == "member" && !target) {
+		if q.Op == "member" && !target && structure == 1 {
+			target, err = rpcTrue("is_group_user", q.Group, q.Email, 1)
+		}
+		if err != nil || !member || (q.Op == "member" && !target) {
 			return nil, errUnsupported
 		}
 		found := []map[string]any{{"user-name": q.Email}}
@@ -320,6 +382,15 @@ func webGroups(ctx context.Context, q groupRequest) (any, error) {
 		if !(me.Admin || me.Owner) {
 			return nil, errUnsupported
 		}
+		// Single additions reject inherited membership. Bulk additions consider only direct membership.
+		if structure == 1 && q.Single {
+			if len(q.Emails) != 1 {
+				return nil, errUnsupported
+			}
+			if member, err := rpcTrue("is_group_user", q.Group, q.Emails[0], 1); err != nil || member {
+				return nil, errUnsupported
+			}
+		}
 		return addGroupMembers(q, group, change)
 	case "admin":
 		if !me.Owner || !target {
@@ -355,6 +426,7 @@ func webGroups(ctx context.Context, q groupRequest) (any, error) {
 		}
 		// Without this a sync client keeps the lost access for up to two hours.
 		permCache.Clear()
+		tokenCache.Clear()
 		return true, err
 	default:
 		return nil, errUnsupported

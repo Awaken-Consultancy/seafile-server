@@ -189,12 +189,21 @@ func webLibrary(ctx context.Context, q libraryRequest) (any, error) {
 	}
 	raw, err = call("seafile_get_repo_owner", q.Repo)
 	owner, _ := raw.(string)
-	// Department libraries follow other rules.
-	if err != nil || owner == "" || strings.Contains(owner, "@seafile_group") {
+	if err != nil || owner == "" {
 		return nil, errUnsupported
 	}
+	department, staff, err := departmentOwner(owner, q.User)
+	if err != nil {
+		return nil, err
+	}
+	if department != "" {
+		switch q.Op {
+		case "admin", "clean", "transfer":
+			return nil, errUnsupported
+		}
+	}
 	admin := func() bool {
-		return owner == q.User || sharedAdmin(shareRequest{User: q.User, Repo: q.Repo, Admin: q.Admin, AdminGroups: q.AdminGroups})
+		return staff || owner == q.User || sharedAdmin(shareRequest{User: q.User, Repo: q.Repo, Admin: q.Admin, AdminGroups: q.AdminGroups})
 	}
 
 	// These have their own permission rule.
@@ -211,7 +220,7 @@ func webLibrary(ctx context.Context, q libraryRequest) (any, error) {
 		}
 		return true, nil
 	case "limit", "limit-set":
-		if owner != q.User || repo["is-virtual"] != false {
+		if (!staff && owner != q.User) || repo["is-virtual"] != false {
 			return nil, errUnsupported
 		}
 		if q.Op == "limit-set" {
@@ -244,7 +253,7 @@ func webLibrary(ctx context.Context, q libraryRequest) (any, error) {
 		return map[string]any{"name": repo["name"], "users": users}, nil
 	case "revert":
 		commit, err := call("seafile_get_commit", q.Repo, 1, q.Commit)
-		if err != nil || commit == nil || owner != q.User || (repo["encrypted"] != false && !decrypted(q.Repo, q.User)) {
+		if err != nil || commit == nil || (!staff && owner != q.User) || (repo["encrypted"] != false && !decrypted(q.Repo, q.User)) {
 			return nil, errUnsupported
 		}
 		if ctx.Err() != nil {
@@ -284,7 +293,7 @@ func webLibrary(ctx context.Context, q libraryRequest) (any, error) {
 		if err != nil {
 			return nil, errUnsupported
 		}
-		return map[string]any{"repo": repo, "perm": perm, "owner": owner, "admin": admin(), "no_quota": left < 0,
+		return map[string]any{"repo": repo, "perm": perm, "owner": owner, "department": department, "admin": admin(), "no_quota": left < 0,
 			"shared": shared != float64(0) || public != float64(0),
 			"locked": repo["encrypted"] != false && !decrypted(q.Repo, q.User)}, nil
 	case "root": // Of the library, and optionally the presence of a file.
