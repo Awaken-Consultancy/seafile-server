@@ -9,15 +9,13 @@ requests of seafile-client at startup and on its 5 minute timers, with the heade
 import json
 import logging
 import re
-import struct
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import zlib
 
-from native_server import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Server, png, sh, teardown, wait_until  # noqa: E402
 
 log = logging.getLogger("check_client")
 run = uuid.uuid4().hex[:10]
@@ -89,14 +87,6 @@ def share(token, repo, permission, **target):
     result = call("PUT", f"/api2/repos/{repo}/dir/shared_items/?p=/", token,
                   data={"share_type": kind, "permission": permission, **target})
     assert len(result[2]["success"]) == 1, result[:3]
-
-
-def png(side, shade):
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = (b"\0" + bytes([shade, 80, 160]) * side) * side
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def set_avatar(token, shade):
@@ -218,8 +208,13 @@ try:
     star_twice("POST", admin, STARS, {"repo_id": str(uuid.uuid4()), "path": "/"}, status=404)
     star_twice("POST", admin, STARS, {"repo_id": repo}, status=400)
     assert len(same(STARS, admin)["starred_item_list"]) == 10
-    thumbnail = call("GET", f"/api2/repos/{repo}/thumbnail/?p=/photo.PNG&size=256", admin)
-    assert thumbnail[0] == 200, thumbnail[:3]
+    preview = f"/api2/repos/{repo}/thumbnail/?p=/photo.PNG&size=256"
+    thumbnail = call("GET", preview, admin)
+    assert thumbnail[:2] == (200, "seahub") and thumbnail[2].startswith(b"\xff\xd8")
+    hit = call("GET", preview, admin)
+    assert hit[:3] == (200, "hono", thumbnail[2])
+    assert hit[3]["Content-Type"] == thumbnail[3]["Content-Type"]
+    assert call("GET", preview, bob)[:2] == (403, "seahub")
     listing = same(f"/api/v2.1/repos/{repo}/dir/?p=/&with_thumbnail=true&thumbnail_size=256", admin)
     cached = [e["name"] for e in listing["dirent_list"] if "encoded_thumbnail_src" in e]
     assert cached == ["photo.PNG"], cached
@@ -304,7 +299,7 @@ try:
     assert device_row().endswith("\t1")
     age("wiped_at=UTC_TIMESTAMP()")
     before = sync_tokens()
-    for path in (unseen, STARS, f"/api2/repo-tokens/?repos={repo}", avatar(admin_id), "/api2/groups/"):
+    for path in (preview, unseen, STARS, f"/api2/repo-tokens/?repos={repo}", avatar(admin_id), "/api2/groups/"):
         result = call("GET", path, device, headers=headers)
         assert (*result[:2], result[3].get("X-Seafile-Wiped")) in ((401, "seahub", "true"), (401, "seahub", None)), result[:3]
         want = call("GET", path, device, True, headers=headers)
@@ -330,6 +325,7 @@ try:
     shell('kill -TERM "$(cat /opt/seafile/pids/seahub.pid)"')
     wait_until("Gunicorn stopped", lambda: shell("pgrep -f seahub[.]wsgi >/dev/null || echo stopped", check=False) == "stopped",
                timeout=60, interval=1)
+    assert call("GET", preview, device, headers=headers)[:3] == (200, "hono", thumbnail[2])
     assert call("GET", "/api2/ping/", None, headers=QT)[:3] == (200, "seahub", "pong")  # no backend header on ping
     assert login(admin_id, headers, platform="mac", device_id="c" * 40, device_name="laptop", client_version="9.0.16",
                  platform_version="") == device

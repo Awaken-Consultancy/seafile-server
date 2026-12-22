@@ -9,6 +9,7 @@ export type Web = {
   sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
   csrf: { header: string; trustedOrigins: string[]; cookieDomain: string | null } | null;
   previewMax: number; fileFlags: Record<string, [preview: boolean, edit: boolean][] | null> | null;
+  cachedThumbnails?: boolean; thumbnailImages?: string[];
   officeAgent: string; thumbnailExtensions: string[]; shell: Record<"true" | "false", string> | null;
 };
 
@@ -175,7 +176,29 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
     const match = SHELL.exec(path);
     const web = await readWeb();
     const agent = c.req.header("User-Agent");
-    if (!match || !web?.shell || agent?.includes(web.officeAgent)) return fallback();
+    if (!web?.shell || agent?.includes(web.officeAgent)) return fallback();
+    const preview = /^\/thumbnail\/([-0-9a-f]{36})\/([1-9]\d{0,3})\/([^/].*)$/.exec(path);
+    if (preview && web.cachedThumbnails) {
+      if (c.req.method !== "GET" || ["Range", "If-Range", "If-Match", "If-None-Match", "If-Unmodified-Since"]
+          .some(h => c.req.header(h) !== undefined)) return fallback();
+      const session = await sessionUser(sql, c, web);
+      if (!session) return fallback();
+      const [, repo, size, file] = preview;
+      const { data, mtime } = await rpc<{ data: string; mtime: number }>("thumbnail", session.user,
+        { repo, size: Number(size), path: "/" + file });
+      const modified = new Date(mtime * 1000).toUTCString();
+      const since = c.req.header("If-Modified-Since");
+      if (since && new Date(since).toUTCString() !== since) return fallback();
+      c.header("X-Seafile-Backend", "hono");
+      c.header("Vary", "Accept-Language, Cookie");
+      c.header("Content-Language", "en");
+      c.header("Last-Modified", modified);
+      if (since && Date.parse(since) >= mtime * 1000) return c.body(null, 304);
+      return c.body(Buffer.from(data, "base64"), 200, {
+        "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=604800",
+      });
+    }
+    if (!match) return fallback();
     const csrf = cookies(c.req.header("Cookie") ?? "").get(web.csrfCookie);
     if (!csrf || !/^[A-Za-z0-9]{32}$/.test(csrf)) return fallback();
     const session = await sessionUser(sql, c, web);

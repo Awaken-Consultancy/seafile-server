@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -73,6 +75,7 @@ type webRequest struct {
 	Filter     string
 	Recursive  bool
 	Thumbnails bool
+	Size       int
 	Email      string
 	Files      []string
 	Items      []webItem
@@ -187,6 +190,8 @@ func webRead(ctx context.Context, route string, q webRequest) (any, error) {
 			return webFileDetail(q, id, perm)
 		}
 		return map[string]string{"id": id}, nil
+	case "/thumbnail":
+		return webThumbnail(q)
 	case "/tree":
 		return webTree(ctx, q)
 	case "/history":
@@ -403,4 +408,41 @@ func webFileDetail(q webRequest, id string, perm any) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"id": id, "permission": perm, "mtime": entry["mtime"], "modifier": entry["modifier"], "size": size}, nil
+}
+
+// Only resolve a cache key from the current, authorized file. The web process
+// cannot request a thumbnail by object ID or choose a filesystem location.
+func webThumbnail(q webRequest) (any, error) {
+	if !utils.IsValidUUID(q.Repo) || q.Size < 1 || q.Size > 4096 ||
+		!strings.HasPrefix(q.Path, "/") || path.Clean(q.Path) != q.Path || strings.ContainsRune(q.Path, 0) {
+		return nil, errUnsupported
+	}
+	if _, err := folderPerm(q.Repo, q.Path, q.User); err != nil {
+		return nil, errUnsupported
+	}
+	raw, err := rpcclient.Call("seafile_get_repo", q.Repo)
+	repo, ok := raw.(map[string]any)
+	if err != nil || !ok || repo["encrypted"] != false || repo["is-corrupted"] != false {
+		return nil, errUnsupported
+	}
+	raw, err = rpcclient.Call("seafile_get_file_id_by_path", q.Repo, q.Path)
+	id, ok := raw.(string)
+	if err != nil || !ok || !utils.IsObjectIDValid(id) {
+		return nil, errUnsupported
+	}
+	f, err := os.OpenInRoot("/opt/seafile/seahub-data/thumbnail", strconv.Itoa(q.Size)+"/"+id)
+	if err != nil {
+		return nil, errUnsupported
+	}
+	defer f.Close()
+	const maxBytes = 1 << 20
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return nil, errUnsupported
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(data)) != info.Size() {
+		return nil, errUnsupported
+	}
+	return map[string]any{"data": data, "mtime": info.ModTime().Unix()}, nil
 }

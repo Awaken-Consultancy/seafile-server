@@ -256,13 +256,14 @@ async function directory(sql: SQL, user: string, repo: string, query: URLSearchP
   return tree;
 }
 
+function thumbnailExtension(name: string) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
+}
+
 // Like Seahub, advertise cached previews only. Never generate one during a listing.
 async function addThumbnails(tree: Tree, user: string, repo: string, settings: Settings, size: number, extensions: string[]) {
-  const images = tree.entries.filter(e => {
-    const dot = e.name.lastIndexOf(".");
-    return e.type === "file" && dot > 0 && /[^.]/.test(e.name.slice(0, dot)) &&
-      extensions.includes(e.name.slice(dot + 1).toLowerCase());
-  });
+  const images = tree.entries.filter(e => e.type === "file" && extensions.includes(thumbnailExtension(e.name)));
   const dir = settings.thumbnails.replace(/[^/]+$/, String(size));
   // Keep each request below the socket's 1 MiB limit even in large folders.
   for (let i = 0; i < images.length; i += 1000) {
@@ -392,7 +393,18 @@ export function nativeApp(sql: SQL) {
     const params = url.searchParams;
     if (new Set(params.keys()).size !== params.size || params.has("format")) return fallback();
     let result;
-    if (url.pathname === "/api2/auth/ping/") {
+    const preview = /^\/api2\/repos\/([0-9a-f-]{36})\/thumbnail\/$/.exec(url.pathname);
+    if (preview) {
+      const path = params.get("p"), size = params.get("size");
+      // Seahub rejects video even on a cache hit. Only handle known image types.
+      const config = web ?? await readWeb();
+      const ext = thumbnailExtension(path?.split("/").at(-1) ?? "");
+      if (params.size !== 2 || !path?.startsWith("/") || !size || !/^[1-9]\d{0,3}$/.test(size) ||
+          !config?.cachedThumbnails || !ext || !config.thumbnailImages?.includes(ext))
+        return fallback();
+      const { data } = await rpc<{ data: string }>("thumbnail", user, { repo: preview[1], path, size: Number(size) });
+      result = Buffer.from(data, "base64");
+    } else if (url.pathname === "/api2/auth/ping/") {
       if (web) return fallback(); // AuthPing is token-only.
       result = await rpc<string>("ping", user);
     } else if (url.pathname === "/api2/account/info/") {
@@ -467,6 +479,7 @@ export function nativeApp(sql: SQL) {
     c.header("Vary", "Authorization, Cookie");
     c.header("X-Content-Type-Options", "nosniff");
     c.header("X-Frame-Options", "DENY");
+    if (Buffer.isBuffer(result)) return c.body(result, 200, { "Content-Type": "image/jpeg" });
     return c.json(result);
   });
   app.onError((err, c) => {

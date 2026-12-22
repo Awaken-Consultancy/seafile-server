@@ -60,7 +60,7 @@ route += r"""
     }
 """
 route += r"""
-    location ~ "^/(api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
+    location ~ "^/(api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail|thumbnail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         client_max_body_size 0;
@@ -99,6 +99,20 @@ route += r"""
 """
 # Logged-in web app pages (react_fake_view). Hono renders the exported shell.
 route += r"""
+    location ~ "^/thumbnail/[-0-9a-f]{36}/[0-9]+/.+" {
+        error_page 418 502 503 504 = @seahub;
+        if ($request_method != GET) { return 418; }
+        if ($http_cookie = "") { return 418; }
+        proxy_intercept_errors on;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 4s;
+        proxy_pass http://127.0.0.1:8097;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
     location ~ "^/(libraries/|my-libs/(deleted/)?|starred/|shared-libs/|groups/|group/[0-9]+/|activities/(all|mine)/|linked-devices/|share-admin-(libs|folders|share-links|upload-links)/|library/[-0-9a-f]{36}/.*)?$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }

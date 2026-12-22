@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from native_server import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Server, png, sh, teardown, wait_until  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("check_web")
@@ -121,7 +121,7 @@ try:
     admin, secret = login(s.email, s.password)
     repo = s.api("POST", "/api2/repos/", b"name=Docs")["repo_id"]
     s.upload(repo, "notes.txt", b"hello\n")
-    s.upload(repo, "a + b.PNG", b"not really a png")
+    s.upload(repo, "a + b.PNG", png(300, 27))
     s.api("POST", f"/api2/repos/{repo}/dir/?p=/sub", b"operation=mkdir", raw=True)
     for path in ("/", "/libraries/", "/my-libs/", "/starred/", "/groups/", "/my-libs/deleted/",
                  f"/library/{repo}/", f"/library/{repo}/Docs/", f"/library/{repo}/Docs/sub/"):
@@ -148,9 +148,31 @@ try:
     listing = json_parity(previews, admin)["dirent_list"]
     photo = next(e for e in listing if e["name"] == "a + b.PNG")
     assert "encoded_thumbnail_src" not in photo
-    # Seed only one cache size. Listing must neither generate nor serve previews.
-    sh("docker", "exec", name, "sh", "-ec",
-       'd=/opt/seafile/seahub-data/thumbnail/256; mkdir -p "$d"; touch "$d/$1"', "sh", photo["id"])
+    # A cache miss must reach Seahub to render the image.
+    thumb = f"/thumbnail/{repo}/256/a%20%2B%20b.PNG"
+    status, backend, _, generated = get(thumb, admin)
+    assert status == 200 and backend != "hono" and generated.startswith(b"\xff\xd8")
+    ref = get(thumb, admin, REFERENCE)
+    assert ref[1] != "hono" and ref[3] == generated
+    modified = ref[2]["Last-Modified"]
+    for extra, expected in (({}, 200), ({"If-Modified-Since": modified}, 304),
+                            ({"If-Modified-Since": "Sat, 01 Jan 2000 00:00:00 GMT"}, 200)):
+        got = get(thumb, admin, extra)
+        want = get(thumb, admin, {**REFERENCE, **extra})
+        assert got[:2] == (expected, "hono") and want[0] == expected and got[3] == want[3], got[:2]
+        for key in ("Content-Type", "Cache-Control", "Last-Modified", "Vary", "Content-Language"):
+            assert got[2].get(key) == want[2].get(key), (key, got[2].get(key), want[2].get(key))
+    for cookie in ("", "sessionid=" + "a" * 32, reader):
+        denied = get(thumb, cookie)
+        assert denied[1] != "hono" and denied[3] != generated
+    shares = f"/api2/repos/{repo}/dir/shared_items/?p=/"
+    s.api("PUT", shares, urllib.parse.urlencode({"share_type": "user", "permission": "r", "username": uid}).encode(),
+          headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert get(thumb, reader)[1::2] == ("hono", generated)
+    s.api("DELETE", shares + "&share_type=user&username=" + urllib.parse.quote(uid), raw=True)
+    revoked = get(thumb, reader)
+    assert revoked[1] != "hono" and revoked[3] != generated
+    log.info("cached thumbnail bytes, revocation and conditional responses match")
     cached = json_parity(previews + "&thumbnail_size=0256", admin)["dirent_list"]
     assert [e["encoded_thumbnail_src"] for e in cached if "encoded_thumbnail_src" in e] == [
         f"thumbnail/{repo}/256/a%20%2B%20b.PNG"]
@@ -172,6 +194,8 @@ try:
     # Gunicorn stays asleep while Hono serves shells and cookie reads.
     wait_until("Gunicorn stopped", asleep, timeout=30, interval=1)
     assert get(previews + "&thumbnail_size=256", admin)[1] == "hono"
+    hit = get(thumb, admin)
+    assert hit[:2] == (200, "hono") and hit[3] == generated
     samples = {"hono": [], "seahub": []}
     for i in range(20):
         assert get("/libraries/", admin, timings=samples["hono"])[1] == "hono"

@@ -178,6 +178,13 @@ def write_shell():
         "previewMax": settings.FILE_PREVIEW_MAX_SIZE,
         "fileFlags": file_flags(),
         "officeAgent": ONLYOFFICE_DESKTOP_EDITOR_HTTP_USER_AGENT,
+        # Go opens only the standard cache root and serves the stock JPEG format.
+        "cachedThumbnails": (
+            os.path.realpath(settings.THUMBNAIL_ROOT) == os.path.realpath("/opt/seafile/seahub-data/thumbnail")
+            and settings.THUMBNAIL_EXTENSION == "jpeg"
+            and getattr(settings, "THUMBNAIL_CACHE_DAYS", 7) == 7
+        ),
+        "thumbnailImages": sorted(ext for ext, kind in FILEEXT_TYPE_MAP.items() if kind == IMAGE),
         "thumbnailExtensions": sorted(
             ext for ext, kind in FILEEXT_TYPE_MAP.items()
             if kind in (IMAGE, PDF) or (kind == VIDEO and video)

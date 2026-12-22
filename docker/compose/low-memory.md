@@ -51,7 +51,7 @@ not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
 This is still a staged migration. Browser login, 2FA, admin, protected
-public links, thumbnails, text and office viewers, editors, and most other
+public links, thumbnail generation, text and office viewers, editors, and most other
 web pages still need Django. Keep
 Seahub installed, including its startup and migration scripts.
 
@@ -85,8 +85,12 @@ accounts and permissions via a restricted Unix socket. Directory walks
 use server-provided child IDs. Author profiles are fetched in one batch.
 For nonrecursive v2.1 listings with with_thumbnail=true, Hono checks the
 requested cache size in batches and includes preview URLs only for cached
-files in unencrypted libraries. Generating and serving the images still
-requires Seahub.
+files in unencrypted libraries. Logged-in browsers and api2 image requests
+can fetch cached JPEGs without waking Seahub. Go checks the active account,
+file permission and library encryption, then resolves the current file ID
+before opening the cache. Browser responses support If-Modified-Since.
+Cache misses, nonstandard cache settings, public links, sizes above 4096
+and previews larger than 1 MiB still go to Seahub.
 Requests exceeding 50,000 visited entries, 128 levels or 1,000 authors
 fall back to Seahub, as do changed device metadata, unsupported options
 and service failures.
