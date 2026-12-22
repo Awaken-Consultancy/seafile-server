@@ -1077,7 +1077,8 @@ create_tables_mysql (SeafRepoManager *mgr)
 
     sql = "CREATE TABLE IF NOT EXISTS VirtualRepo (id BIGINT NOT NULL PRIMARY KEY AUTO_INCREMENT, "
         "repo_id CHAR(36),"
-        "origin_repo CHAR(36), path TEXT, base_commit CHAR(40), UNIQUE INDEX(repo_id), INDEX(origin_repo))"
+        "origin_repo CHAR(36), path TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, "
+        "base_commit CHAR(40), UNIQUE INDEX(repo_id), INDEX(origin_repo))"
         "ENGINE=INNODB";
     if (seaf_db_query (db, sql) < 0)
         return -1;

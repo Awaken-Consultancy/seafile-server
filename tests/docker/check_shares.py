@@ -307,11 +307,20 @@ try:
     twin("PUT", REPO, {"share_type": "personal", "user": dave[1], "permission": "rw"})
     twin("PUT", REPO, {"share_type": "group", "group_id": other, "permission": "admin"}, who=web, as_json=True)
     twin("DELETE", url(REPO, share_type="group", group_id=other), who=web)
-    twin("DELETE", url(REPO, share_type="personal", user=alice[1]))  # leaves an admin row, as in Seahub
-    assert db(f"SELECT COUNT(*) FROM share_extrasharepermission WHERE share_to='{alice[1]}'") == "2"
+    twin("DELETE", url(REPO, share_type="personal", user=alice[1]))
+    assert db(f"SELECT COUNT(*) FROM share_extrasharepermission WHERE share_to='{alice[1]}'") == "0"
+    # Admin rows that older versions left behind grant nothing, and sharing again drops them.
+    for repo in (a, b):
+        db(f"INSERT INTO share_extrasharepermission (repo_id, share_to, permission) VALUES ('{repo}', '{alice[1]}', 'admin')")
+        db(f"INSERT INTO share_extragroupssharepermission (repo_id, group_id, permission) VALUES ('{repo}', {other}, 'admin'), ('{repo}', {team}, 'admin')")
+    for path in ("/api/v2.1/repo-folder-share-info/?repo_id={}", "/api/v2.1/repos/{}/share-links/"):
+        refused("GET", path, who=alice[0])
     refused("DELETE", url(REPO, share_type="personal", user=dave[1]), who=alice[0])
-    # Seahub turns the forgotten row into admin rights again, so only Seahub does it.
     put("user", [alice[1]], "r", native=False)
+    put("group", [team], "r", native=False)
+    assert db(f"SELECT COUNT(*) FROM share_extrasharepermission WHERE share_to='{alice[1]}'") == "0"
+    assert db(f"SELECT COUNT(*) FROM share_extragroupssharepermission WHERE group_id={team}") == "0"
+    one("POST", alice[1], "admin")
     refused("PUT", REPO, {"share_type": "personal", "user": bob[1], "permission": "r"}, who=alice[0])
     refused("DELETE", url(REPO, share_type="nobody", user=bob[1]), status=400)
     refused("PUT", REPO, {"share_type": "personal", "user": bob[1], "permission": "x"}, status=400)
@@ -333,6 +342,26 @@ try:
     one("DELETE", team, path="/docs")
     one("DELETE", bob[1], path="/docs", who=web)
     log.info("the owner's page and leaving match Seahub")
+
+    # Folders whose names differ only in case or accents are different folders.
+    clear()
+    twins = ("/Case", "/case", "/cäse")
+    for repo in (a, b):
+        for folder in twins:
+            assert call("POST", url(f"/api2/repos/{repo}/dir/", p=folder), {"operation": "mkdir"})[0] == 201
+    found = [put("user", [bob[1]], "r", folder)["virtual_repo_id"] for folder in twins]
+    put("user", [carol[1]], "r", "/case")
+    put("group", [team], "r", "/case")
+    one("POST", bob[1], "rw", "/case")
+    one("POST", team, "rw", "/case")
+    ids = db(f"SELECT DISTINCT repo_id FROM seafile_db.VirtualRepo WHERE origin_repo='{a}' AND path IN ('/Case', '/case', '/cäse')").split()
+    assert len(found) == 3 and len(ids) == 3, (found, ids)
+    assert db(f"SELECT v.path, s.permission FROM seafile_db.SharedRepo s JOIN seafile_db.VirtualRepo v ON v.repo_id=s.repo_id "
+              f"WHERE v.origin_repo='{a}' AND s.to_email='{bob[1]}' ORDER BY v.path").splitlines() == ["/Case\tr", "/case\trw", "/cäse\tr"]
+    one("DELETE", bob[1], path="/case")
+    one("DELETE", team, path="/case")
+    assert len(twin("GET", url(ITEMS, p="/Case"))) == 1 and len(twin("GET", url(ITEMS, p="/case"))) == 1
+    log.info("similar folder names stay apart")
 
     # Denied, invalid or unusual.
     clear()

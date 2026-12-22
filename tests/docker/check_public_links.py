@@ -311,6 +311,17 @@ try:
         for agent, cookie in ((pairs[-1][1], jar), (pairs[-1][2], "sessionid=" + "a" * 32)):
             request = urllib.request.Request(s.url + f"/seafhttp/f/{token}/", headers={"Cookie": cookie, "User-Agent": agent})
             assert urllib.request.urlopen(request, timeout=30).read()
+    # A view-only file is served only to the viewers that need this address.
+    for title, status in (("root.pdf", 200), ("root.png", 403), ("root.docx", 403), ("root.txt", 403)):
+        token = variant(single[title], permission="'view_only'")
+        for cookie in (jar, "sessionid=" + "a" * 32):
+            for suffix in ("", "?op=view"):
+                try:
+                    got = urllib.request.urlopen(urllib.request.Request(
+                        s.url + f"/seafhttp/f/{token}/{suffix}", headers={"Cookie": cookie}), timeout=30).status
+                except urllib.error.HTTPError as err:
+                    got = err.code
+                assert got == status, (title, cookie, suffix, got)
     events = compare_audit()
     assert len(events[pairs[-1][1]]) == 1, events[pairs[-1][1]]
     log.info("file server link check matches: %s", events[pairs[-1][1]])

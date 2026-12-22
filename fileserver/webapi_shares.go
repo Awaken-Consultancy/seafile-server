@@ -83,7 +83,7 @@ func webShares(ctx context.Context, q shareRequest) (any, error) {
 		repo["is-corrupted"] != false || (repo["encrypted"] != false && q.Path != "/") {
 		return nil, errUnsupported
 	}
-	if q.Op != "list" && owner != q.User && (q.OwnerOnly || !(q.Admin || staffOfAny(q.AdminGroups, q.User))) {
+	if q.Op != "list" && owner != q.User && (q.OwnerOnly || !sharedAdmin(q)) {
 		return nil, errUnsupported
 	}
 	if q.Op == "info" { // Seahub asks only for a library admin here.
@@ -196,10 +196,21 @@ func groupInfo(id int) (name string, department bool, err error) {
 	return name, parent != 0, nil
 }
 
-func staffOfAny(groups []int, user string) bool {
-	return slices.ContainsFunc(groups, func(id int) bool {
-		staff, err := rpcclient.Call("check_group_staff", id, user, 0)
-		return err == nil && staff == float64(1)
+// sharedAdmin mirrors is_repo_admin. An admin row can outlive its share, so the share must still exist.
+func sharedAdmin(q shareRequest) bool {
+	call := rpcclient.Call
+	if q.Admin {
+		if share, err := call("get_shared_repo_by_path", q.Repo, nil, q.User, 0); err == nil && share != nil {
+			return true
+		}
+	}
+	return slices.ContainsFunc(q.AdminGroups, func(id int) bool {
+		staff, err := call("check_group_staff", id, q.User, 0)
+		if err != nil || staff != float64(1) {
+			return false
+		}
+		share, err := call("get_group_shared_repo_by_path", q.Repo, nil, id, 0)
+		return err == nil && share != nil
 	})
 }
 

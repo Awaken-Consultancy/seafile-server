@@ -186,8 +186,9 @@ Sharing libraries and folders with users and groups is native too
 removing shares, leaving a share, and the lists of what you share. Every
 target is checked before anything changes. Notifications and permission
 audit events match Seahub. Sync clients lose a share withdrawn this way at
-once. Department libraries, custom permissions, public libraries and user
-search stay on Seahub.
+once. The image also patches Seahub so that library admin rights end with the
+share. Unshared admins used to keep some of them. Department libraries,
+custom permissions, public libraries and user search stay on Seahub.
 
 Anonymous visitors of plain links are served by webapi/public.ts and
 fileserver/webapi_public.go. A plain link has no password or user scope and
@@ -200,6 +201,16 @@ is a 500 and Seahub does not repeat it. Thumbnails, zip downloads, text and
 office previews, libraries with file tags and protected links still wake
 Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
 all public links on Seahub.
+
+The file server refuses the direct address of a view-only file link, except
+for PDF, video and Markdown files, whose viewers load the file from there. A
+visitor who can view such a file can still save it.
+
+Startup makes three path columns compare byte for byte (VirtualRepo,
+share_fileshare and share_uploadlinkshare). Before this, sharing /docs in a
+library that already shared /Docs gave access to /Docs. Existing shares are
+not changed, so check libraries with folder names that differ only in case or
+accents. The change locks each table once while it is rewritten.
 
 Hono (webapi/auth.ts, fileserver/webapi_auth.go) also answers password
 login at /api2/auth-token/ when Seahub uses Redis and the anon throttle is

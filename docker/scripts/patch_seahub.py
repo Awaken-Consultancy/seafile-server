@@ -1,5 +1,6 @@
 """Apply fork-specific changes to the bundled Seahub 13.0.32."""
 from pathlib import Path
+import re
 import sys
 
 
@@ -32,9 +33,69 @@ def patch_history(source):
     return source.replace(old, new).replace('        # argument check\n', '        creators = {}\n')
 
 
+def patch_admin(source):
+    # The row that makes someone a library admin can outlive the share.
+    # Trust it only while the share exists, and drop it when sharing again.
+    for old, new in [
+        ("""        user_share_permission = ExtraSharePermission.objects. \\
+            get_user_permission(repo_id, username)
+""", """        is_org = not seafile_api.get_repo_owner(repo_id)
+        user_share_permission = check_user_share_in_permission(repo_id, username, is_org)
+"""),
+        ("            if is_group_admin(group_id, username):\n                return True\n    except",
+         "            if is_group_admin(group_id, username) and \\\n"
+         "                    check_group_share_in_permission(repo_id, group_id, is_org) == PERMISSION_ADMIN:\n"
+         "                return True\n    except"),
+        ("""    if path == '/' and extra_share_permission == PERMISSION_ADMIN:
+        ExtraSharePermission.objects.create_share_permission(""",
+         """    if path == '/':
+        ExtraSharePermission.objects.update_share_permission("""),
+        ("""    if path == '/' and extra_share_permission == PERMISSION_ADMIN:
+        ExtraGroupsSharePermission.objects.create_share_permission(""",
+         """    if path == '/':
+        ExtraGroupsSharePermission.objects.update_share_permission("""),
+    ]:
+        if source.count(old) != 1:
+            raise ValueError('Unexpected Seahub share helper')
+        source = source.replace(old, new)
+    return source
+
+
+def patch_unshare(source):
+    # The owner's page did not remove that row.
+    for pattern, model in [
+        (r'( +)seafile_api\.remove_share\(([\w.]+), \w+, (\w+)\)\n', 'ExtraSharePermission'),
+        (r'( +)seafile_api\.unset_group_repo\(([\w.]+), (\w+), \w+\)\n', 'ExtraGroupsSharePermission'),
+    ]:
+        source, count = re.subn(pattern, lambda m: (
+            f'{m[0]}{m[1]}{model}.objects.delete_share_permission({m[2]}, {m[3]})\n'), source)
+        if count != 1:
+            raise ValueError('Unexpected Seahub unshare view')
+    return source
+
+
+def patch_link_access(source):
+    # The file server asks here before it sends the file of a link. Viewers
+    # of the listed types read the file from that address; others need no access.
+    old = """        repo_id = share_obj.repo_id
+        repo = seafile_api.get_repo(repo_id)
+"""
+    if source.count(old) != 1:
+        raise ValueError('Unexpected Seahub link check')
+    return source.replace(old, """        if share_obj.s_type == 'f' and not share_obj.get_permissions()['can_download'] and \\
+                get_file_type_and_ext(share_obj.get_obj_name())[0] not in FILE_TYPE_FOR_NEW_FILE_LINK:
+            error_msg = 'Permission denied.'
+            return api_error(status.HTTP_403_FORBIDDEN, error_msg)
+
+""" + old)
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1])
-    history = root / 'api2/endpoints/file_history.py'
-    patched = patch_history(history.read_text())
-    compile(patched, str(history), 'exec')
-    history.write_text(patched)
+    for name, patch in [('api2/endpoints/file_history.py', patch_history), ('share/utils.py', patch_admin),
+                        ('api2/endpoints/shared_repos.py', patch_unshare),
+                        ('api2/endpoints/internal_api.py', patch_link_access)]:
+        path = root / name
+        patched = patch(path.read_text())
+        compile(patched, str(path), 'exec')
+        path.write_text(patched)

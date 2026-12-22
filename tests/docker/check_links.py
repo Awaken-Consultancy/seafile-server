@@ -535,6 +535,13 @@ try:
     assert modes == ["640 /run/seafile-public/public.json", "644 /run/seafile-public/settings.json", "640 /run/seafile-public/web.json", "0"], modes
     log.info("link policies match Seahub")
 
+    # A link to one folder must never be answered with the link of a similar name.
+    for folder in ("Case", "case"):
+        for repo in (a, b):
+            s.api("POST", f"/api2/repos/{repo}/dir/?p=/{folder}", b"operation=mkdir")
+        for kind in (SHARE, UPLOAD):
+            assert all(made["path"] == f"/{folder}/" for made in twin("POST", kind, link("/" + folder)))
+
     # Gunicorn stopped.
     stop()
 

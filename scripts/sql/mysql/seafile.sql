@@ -307,7 +307,7 @@ CREATE TABLE IF NOT EXISTS VirtualRepo (
   id BIGINT NOT NULL PRIMARY KEY AUTO_INCREMENT,
   repo_id CHAR(36),
   origin_repo CHAR(36),
-  path TEXT,
+  path TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
   base_commit CHAR(40),
   UNIQUE INDEX(repo_id),
   INDEX(origin_repo)

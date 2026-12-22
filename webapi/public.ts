@@ -44,12 +44,17 @@ export function extension(name: string) {
   return dot > 0 && /[^.]/.test(name.slice(0, dot)) ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+const kindOf = (site: Public, ext: string) => site.kinds[Object.hasOwn(site.kinds, ext) ? ext : ""];
+
 // gen_path_link
 export function crumbs(unit: string, path: string, root: string) {
   const names = path.slice(1).split("/");
   return [[root, "/"], ...names.map((name, i) => [name, "/" + names.slice(0, i + 1).join("/")])]
     .map(([crumb, crumbpath]) => fill(unit, { crumb, crumbpath })).join("");
 }
+
+// FILE_TYPE_FOR_NEW_FILE_LINK: their viewers load the file from its permanent address.
+const served = (type: string) => ["PDF", "Video", "Markdown"].includes(type);
 
 const userThrottled = throttle(3000);
 
@@ -193,8 +198,8 @@ export function publicApp(sql: SQL) {
     if (path === "/") return fallback();
     const real = inside ? join(folder(share.path), path.slice(1)) : path;
     const name = base(path), ext = extension(name);
-    const kind = Object.hasOwn(v.site.kinds, ext) ? v.site.kinds[ext] : v.site.kinds[""];
-    const served = ["PDF", "Video", "Markdown"].includes(kind.type); // FILE_TYPE_FOR_NEW_FILE_LINK
+    const kind = kindOf(v.site, ext);
+    const permanentView = served(kind.type);
     const can = share.permission !== "view_only";
     const direct = get("dl") === "1" ? "dl" : get("raw") === "1" ? "raw" : null;
     // Django writes the extension unescaped by escapejs, so an odd one can break the script.
@@ -209,7 +214,7 @@ export function publicApp(sql: SQL) {
         await count(token, "f");
         setCsrf(c, v.web, v.csrf); // ensure_csrf_cookie
       }
-      if (inside || direct === "raw" || !served) await audit(c, share, real);
+      if (inside || direct === "raw" || !permanentView) await audit(c, share, real);
       c.header("Vary", inside ? "Accept-Language, Cookie" : "Cookie, Accept-Language");
       return redirect(c, direct === "dl" && !inside ? permanent : temporary);
     }
@@ -227,12 +232,12 @@ export function publicApp(sql: SQL) {
     const icon = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
     const html = await render(c, v, share, `${kind.type} ${can} ${inside}`.toLowerCase(), {
       path, name, ext, err, size: String(info.size), head: info.head, modified: info.mtime === undefined ? "" : isoTime(info.mtime),
-      raw: hidden ? "" : served && !inside ? permanent : temporary, download: hidden ? "" : permanent,
+      raw: hidden ? "" : permanentView && !inside ? permanent : temporary, download: hidden ? "" : permanent,
       icon: "256/" + v.site.icons[Object.hasOwn(v.site.icons, icon) ? icon : "default"],
       prev: near(index - 1), next: near(index + 1),
       crumbs: crumbs(v.site.crumb, path, share.path === "/" ? info.name : base(share.path.slice(0, -1))) });
     if (!inside) await count(token, "f");
-    if (!err && (inside || !served)) await audit(c, share, real);
+    if (!err && (inside || !permanentView)) await audit(c, share, real);
     return page(c, v, html);
   };
   app.get(`/f/${TOKEN}/`, file("f"));
@@ -300,9 +305,10 @@ export function publicApp(sql: SQL) {
   // adds X-Forwarded-For to everything it proxies.
   app.get(`/link/${TOKEN}`, async c => {
     if (c.req.header("X-Forwarded-For")) return fallback();
-    await visitor(c);
+    const { site } = await visitor(c);
     if (userThrottled(c, "127.0.0.1")) return fallback();
     const share = await link(c.req.param("token"), "f");
+    if (share.permission === "view_only" && !served(kindOf(site, extension(base(share.path))).type)) return fallback();
     return c.json({ User: share.username, Repo: share.repo_id, Path: "/" + strip(share.path) });
   });
 

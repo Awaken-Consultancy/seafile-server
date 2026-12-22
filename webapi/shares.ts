@@ -115,7 +115,7 @@ export function sharesRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
       roles: sharing.roles, allGroups: kind === "group" && await allGroups(sharing, settings), departments: sharing.departments,
       admin: admin.users.has(user), adminGroups: [...admin.groups] };
     const plan = await rpc<Target[]>("w/share", user, args);
-    // An admin row left from an older share would raise the new one, as it does in Seahub.
+    // Seahub drops an admin row left from an older share.
     if (root && plan.some(t => !t.refused && (t.user ? admin.users.has(t.user) : admin.groups.has(t.group!)))) fallback();
     const info = await people(settings, user, plan.flatMap(t => t.user && t.refused !== "missing" ? [t.user] : []));
     return finish((async () => {
@@ -146,8 +146,7 @@ export function sharesRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
     })());
   });
 
-  // Update or remove one share. The v2.1 views are for the owner, notify nobody
-  // and leave the admin row of a removed share behind.
+  // Update or remove one share. The v2.1 views are for the owner and notify nobody.
   async function change(c: Context, op: "update" | "remove", path: string, to: { users?: string[]; groups?: number[] },
       permission: string | undefined, legacy: boolean) {
     const { user, sharing } = await begin(c);
@@ -159,7 +158,7 @@ export function sharesRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
       admin: admin.users.has(user), adminGroups: [...admin.groups], adminTarget: wasAdmin };
     await rpc("w/share", user, args);
     return finish((async () => {
-      if (wasAdmin && permission !== "admin" && (legacy || op === "update")) await removeAdmin(sql, repo, t);
+      if (wasAdmin && permission !== "admin") await removeAdmin(sql, repo, t);
       await call("share", user, { ...args, apply: true });
       await sql.begin(async tx => {
         if (root && permission === "admin") {
