@@ -66,15 +66,16 @@ func startWebAPI() {
 }
 
 type webRequest struct {
-	User      string
-	Repo      string
-	Path      string
-	Sections  []string
-	Filter    string
-	Recursive bool
-	Email     string
-	Files     []string
-	Items     []webItem
+	User       string
+	Repo       string
+	Path       string
+	Sections   []string
+	Filter     string
+	Recursive  bool
+	Thumbnails bool
+	Email      string
+	Files      []string
+	Items      []webItem
 }
 
 func serveWebAPI(w http.ResponseWriter, r *http.Request) {
@@ -362,7 +363,16 @@ func webTree(ctx context.Context, q webRequest) (any, error) {
 	if err := walk(q.Path, root, 0); err != nil {
 		return nil, err
 	}
-	return map[string]any{"entries": entries, "oid": root, "permission": perm, "raw_permission": rawPerm}, nil
+	result := map[string]any{"entries": entries, "oid": root, "permission": perm, "raw_permission": rawPerm}
+	if q.Thumbnails {
+		raw, err := call("seafile_get_repo", q.Repo)
+		repo, ok := raw.(map[string]any)
+		if err != nil || !ok {
+			return nil, errUnsupported
+		}
+		result["encrypted"] = repo["encrypted"]
+	}
+	return result, nil
 }
 
 func webFileDetail(q webRequest, id string, perm any) (any, error) {

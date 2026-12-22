@@ -3,7 +3,7 @@ import type { SQL } from "bun";
 import { readHistory } from "./history";
 import { readWeb, sessionUser } from "./web";
 import { avatar, clientRead } from "./client";
-import { english, fallback } from "./writes";
+import { english, fallback, pyQuote } from "./writes";
 import { isIPv4, isIPv6 } from "node:net";
 
 export type Settings = {
@@ -200,7 +200,8 @@ type Tree = {
   oid: string;
   permission: string;
   raw_permission: string;
-  entries: Array<{ type: string; name: string; parent_dir?: string; starred?: boolean; file_tags?: Tag[]; modifier_email?: string | null; modifier_name?: string; modifier_contact_email?: string }>;
+  encrypted?: boolean;
+  entries: Array<{ id: string; encoded_thumbnail_src?: string; type: string; name: string; parent_dir?: string; starred?: boolean; file_tags?: Tag[]; modifier_email?: string | null; modifier_name?: string; modifier_contact_email?: string }>;
 };
 
 export async function folderTags(sql: SQL, repo: string, dir: string) {
@@ -219,14 +220,14 @@ export async function folderTags(sql: SQL, repo: string, dir: string) {
   return tags;
 }
 
-async function directory(sql: SQL, user: string, repo: string, query: URLSearchParams, legacy: boolean) {
+async function directory(sql: SQL, user: string, repo: string, query: URLSearchParams, legacy: boolean, thumbnails = false) {
   const recursive = query.get("recursive") === "1";
   const filter = query.get("t") || "";
   if (!["0", "1"].includes(query.get("recursive") ?? "0") || !["", "f", "d"].includes(filter) ||
       [...query.keys()].some(key => !["recursive", "t", "p"].includes(key))) return null;
   const dir = (query.get("p") || "").replace(/^\/+|\/+$/g, "");
   const path = dir ? "/" + dir + "/" : "/";
-  const tree = await rpc<Tree>("tree", user, { repo, path, filter, recursive });
+  const tree = await rpc<Tree>("tree", user, { repo, path, filter, recursive, thumbnails });
   const authors = [...new Set(tree.entries.map(e => e.modifier_email).filter((e): e is string => !!e))];
   if (authors.length > 1000) return null;
   const author = await authorNames(sql, authors);
@@ -253,6 +254,25 @@ async function directory(sql: SQL, user: string, repo: string, query: URLSearchP
     });
   }
   return tree;
+}
+
+// Like Seahub, advertise cached previews only. Never generate one during a listing.
+async function addThumbnails(tree: Tree, user: string, repo: string, settings: Settings, size: number, extensions: string[]) {
+  const images = tree.entries.filter(e => {
+    const dot = e.name.lastIndexOf(".");
+    return e.type === "file" && dot > 0 && /[^.]/.test(e.name.slice(0, dot)) &&
+      extensions.includes(e.name.slice(dot + 1).toLowerCase());
+  });
+  const dir = settings.thumbnails.replace(/[^/]+$/, String(size));
+  // Keep each request below the socket's 1 MiB limit even in large folders.
+  for (let i = 0; i < images.length; i += 1000) {
+    const batch = images.slice(i, i + 1000);
+    const exists = await rpc<boolean[]>("files", user, { files: batch.map(e => dir + "/" + e.id) });
+    batch.forEach((entry, j) => {
+      if (exists[j]) entry.encoded_thumbnail_src =
+        pyQuote(`thumbnail/${repo}/${size}/${entry.parent_dir!.replace(/^\/+/, "")}${entry.name}`);
+    });
+  }
 }
 
 // Render the api2 post-write directory listing Seahub returns for reloaddir=true.
@@ -397,22 +417,23 @@ export function nativeApp(sql: SQL) {
       const repo = /^\/(?:api2|api\/v2\.1)\/repos\/([0-9a-f-]{36})\/dir\/$/.exec(url.pathname)?.[1];
       if (!repo) return fallback();
       const thumbnails = params.get("with_thumbnail");
+      const size = params.get("thumbnail_size") ?? settings.thumbnails.split("/").at(-1)!;
       if (thumbnails !== null || params.has("thumbnail_size")) {
         if (url.pathname.startsWith("/api2/") || !["true", "false"].includes(thumbnails ?? "false") ||
             !/^\d+$/.test(params.get("thumbnail_size") ?? "0")) return fallback();
         params.delete("with_thumbnail");
         params.delete("thumbnail_size");
       }
-      const tree = await directory(sql, user, repo, params, url.pathname.startsWith("/api2/"));
+      const previews = thumbnails === "true" && params.get("recursive") !== "1";
+      const tree = await directory(sql, user, repo, params, url.pathname.startsWith("/api2/"), previews);
       if (!tree) return fallback();
-      if (thumbnails === "true" && params.get("recursive") !== "1") {
-        // Seahub adds encoded_thumbnail_src for these types once a thumbnail exists.
-        const extensions = (web ?? await readWeb())?.thumbnailExtensions;
-        if (!extensions || tree.entries.some(e => {
-          const dot = e.name.lastIndexOf(".");
-          return e.type === "file" && dot > 0 && /[^.]/.test(e.name.slice(0, dot)) &&
-            extensions.includes(e.name.slice(dot + 1).toLowerCase());
-        })) return fallback();
+      if (previews) {
+        if (typeof tree.encrypted !== "boolean" || !/^\d{1,9}$/.test(size)) return fallback();
+        if (!tree.encrypted) {
+          const extensions = (web ?? await readWeb())?.thumbnailExtensions;
+          if (!extensions) return fallback();
+          await addThumbnails(tree, user, repo, settings, Number(size), extensions);
+        }
       }
       if (url.pathname.startsWith("/api2/")) {
         c.header("oid", tree.oid);

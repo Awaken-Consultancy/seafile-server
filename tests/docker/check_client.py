@@ -220,6 +220,9 @@ try:
     assert len(same(STARS, admin)["starred_item_list"]) == 10
     thumbnail = call("GET", f"/api2/repos/{repo}/thumbnail/?p=/photo.PNG&size=256", admin)
     assert thumbnail[0] == 200, thumbnail[:3]
+    listing = same(f"/api/v2.1/repos/{repo}/dir/?p=/&with_thumbnail=true&thumbnail_size=256", admin)
+    cached = [e["name"] for e in listing["dirent_list"] if "encoded_thumbnail_src" in e]
+    assert cached == ["photo.PNG"], cached
     call("DELETE", f"/api2/repos/{repo}/file/?p=/deleted.txt", admin)
     call("DELETE", f"/api2/repos/{gone}/", admin)
     call("DELETE", f"/api2/repos/{shared}/dir/shared_items/?p=/&share_type=user&username={admin_id}", alice)

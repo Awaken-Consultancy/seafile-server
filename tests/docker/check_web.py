@@ -102,6 +102,7 @@ def json_parity(path, cookie):
             repo["mtime_relative"] = repo["mtime_relative"].split(" >")[0]
     assert value == expected, (path, value, expected)
     log.info("cookie read parity %s", path)
+    return value
 
 
 def not_hono(path, cookie, extra=None):
@@ -120,7 +121,7 @@ try:
     admin, secret = login(s.email, s.password)
     repo = s.api("POST", "/api2/repos/", b"name=Docs")["repo_id"]
     s.upload(repo, "notes.txt", b"hello\n")
-    s.upload(repo, "photo.png", b"not really a png")
+    s.upload(repo, "a + b.PNG", b"not really a png")
     s.api("POST", f"/api2/repos/{repo}/dir/?p=/sub", b"operation=mkdir", raw=True)
     for path in ("/", "/libraries/", "/my-libs/", "/starred/", "/groups/", "/my-libs/deleted/",
                  f"/library/{repo}/", f"/library/{repo}/Docs/", f"/library/{repo}/Docs/sub/"):
@@ -143,8 +144,20 @@ try:
                  f"/api/v2.1/repos/{repo}/dir/?p=%2Fsub&with_thumbnail=true",
                  f"/api2/repos/{repo}/file/detail/?p=/notes.txt", f"/api2/repos/{repo}/dir/?p=/"):
         json_parity(path, admin)
-    # Thumbnail candidates and token-only views stay on Seahub.
-    not_hono(f"/api/v2.1/repos/{repo}/dir/?p=%2F&with_thumbnail=true", admin)
+    previews = f"/api/v2.1/repos/{repo}/dir/?p=%2F&with_thumbnail=true"
+    listing = json_parity(previews, admin)["dirent_list"]
+    photo = next(e for e in listing if e["name"] == "a + b.PNG")
+    assert "encoded_thumbnail_src" not in photo
+    # Seed only one cache size. Listing must neither generate nor serve previews.
+    sh("docker", "exec", name, "sh", "-ec",
+       'd=/opt/seafile/seahub-data/thumbnail/256; mkdir -p "$d"; touch "$d/$1"', "sh", photo["id"])
+    cached = json_parity(previews + "&thumbnail_size=0256", admin)["dirent_list"]
+    assert [e["encoded_thumbnail_src"] for e in cached if "encoded_thumbnail_src" in e] == [
+        f"thumbnail/{repo}/256/a%20%2B%20b.PNG"]
+    json_parity(previews, admin)
+    json_parity(previews + "&thumbnail_size=512", admin)
+    assert not_hono(previews + "&thumbnail_size=x", admin) == 400
+    assert not_hono(previews, reader) == 403
     not_hono("/api2/auth/ping/", admin)
 
     # Fallbacks: other user's library, missing folder, bad session, foreign language.
@@ -158,6 +171,7 @@ try:
 
     # Gunicorn stays asleep while Hono serves shells and cookie reads.
     wait_until("Gunicorn stopped", asleep, timeout=30, interval=1)
+    assert get(previews + "&thumbnail_size=256", admin)[1] == "hono"
     samples = {"hono": [], "seahub": []}
     for i in range(20):
         assert get("/libraries/", admin, timings=samples["hono"])[1] == "hono"

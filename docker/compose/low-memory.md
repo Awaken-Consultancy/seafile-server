@@ -83,6 +83,10 @@ metadata, directory listings (including recursive traversal on both API
 versions) and indexed new_history. The Go file server validates active
 accounts and permissions via a restricted Unix socket. Directory walks
 use server-provided child IDs. Author profiles are fetched in one batch.
+For nonrecursive v2.1 listings with with_thumbnail=true, Hono checks the
+requested cache size in batches and includes preview URLs only for cached
+files in unencrypted libraries. Generating and serving the images still
+requires Seahub.
 Requests exceeding 50,000 visited entries, 128 levels or 1,000 authors
 fall back to Seahub, as do changed device metadata, unsupported options
 and service failures.
