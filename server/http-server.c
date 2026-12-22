@@ -466,6 +466,9 @@ add_vir_info_to_cache (HttpServer *htp_server, const char *repo_id,
     pthread_mutex_unlock (&htp_server->vir_repo_info_cache_lock);
 }
 
+static void
+free_vir_repo_info (gpointer data);
+
 static char *
 get_repo_store_id (HttpServer *htp_server, const char *repo_id)
 {
@@ -494,6 +497,11 @@ get_repo_store_id (HttpServer *htp_server, const char *repo_id)
         return g_strdup (repo_id);
     } else if (!vinfo || !vinfo->store_id) {
         // out of memory, return NULL
+        return NULL;
+    }
+
+    if (!is_uuid_valid (vinfo->store_id)) {
+        free_vir_repo_info (vinfo);
         return NULL;
     }
 
@@ -636,6 +644,7 @@ get_client_ip_addr (void *data)
     const char *xff = evhtp_kv_find (req->headers_in, "X-Forwarded-For");
     if (xff) {
         struct in_addr addr;
+        struct in6_addr addr6;
         const char *comma = strchr (xff, ',');
         char *copy;
         if (comma)
@@ -644,7 +653,7 @@ get_client_ip_addr (void *data)
             copy = g_strdup(xff);
         if (evutil_inet_pton (AF_INET, copy, &addr) == 1)
             return copy;
-        else if (evutil_inet_pton (AF_INET6, copy, &addr) == 1)
+        else if (evutil_inet_pton (AF_INET6, copy, &addr6) == 1)
             return copy;
         g_free (copy);
     }
@@ -965,6 +974,23 @@ gen_merge_description (SeafRepo *repo,
     return desc;
 }
 
+/* Keeps a client from replacing the encryption settings of a library. Only for
+ * commits that become the head as they are: a client may still upload edits it
+ * made before the password was changed, and a merge uses the current settings. */
+static gboolean
+commit_metadata_matches (const SeafCommit *commit, const SeafCommit *head)
+{
+    return commit->version == head->version &&
+           commit->encrypted == head->encrypted &&
+           commit->enc_version == head->enc_version &&
+           g_strcmp0 (commit->magic, head->magic) == 0 &&
+           g_strcmp0 (commit->random_key, head->random_key) == 0 &&
+           g_strcmp0 (commit->salt, head->salt) == 0 &&
+           g_strcmp0 (commit->pwd_hash, head->pwd_hash) == 0 &&
+           g_strcmp0 (commit->pwd_hash_algo, head->pwd_hash_algo) == 0 &&
+           g_strcmp0 (commit->pwd_hash_params, head->pwd_hash_params) == 0;
+}
+
 static int
 fast_forward_or_merge (const char *repo_id,
                        SeafCommit *base,
@@ -1071,6 +1097,12 @@ retry:
             goto out;
         }
     } else {
+        if (!commit_metadata_matches (new_commit, current_head)) {
+            seaf_warning ("Encryption settings of commit %s don't match repo %s.\n",
+                          new_commit->commit_id, repo_id);
+            ret = -1;
+            goto out;
+        }
         seaf_commit_ref (new_commit);
         merged_commit = new_commit;
     }
@@ -1246,6 +1278,9 @@ check_blocks (SeafRepo *repo, SeafCommit *base, SeafCommit *remote, char **ret_b
 gboolean
 should_ignore (const char *filename)
 {
+    if (!filename || filename[0] == '\0')
+        return TRUE;
+
     char **components = g_strsplit (filename, "/", -1);
     int n_comps = g_strv_length (components);
     int j = 0;
@@ -1253,7 +1288,7 @@ should_ignore (const char *filename)
 
     for (; j < n_comps; ++j) {
         file_name = components[j];
-        if (g_strcmp0(file_name, "..") == 0) {
+        if (g_strcmp0(file_name, ".") == 0 || g_strcmp0(file_name, "..") == 0) {
             g_strfreev (components);
             return TRUE;
         }
@@ -1264,14 +1299,16 @@ should_ignore (const char *filename)
 }
 
 static gboolean
-include_invalid_path (SeafCommit *base_commit, SeafCommit *new_commit) {
+include_invalid_path (SeafCommit *base_commit, SeafCommit *new_commit, gboolean *diff_err) {
     GList *diff_entries = NULL;
     gboolean ret = FALSE;
 
-    int rc = diff_commits (base_commit, new_commit, &diff_entries, TRUE);
+    int rc = diff_commits (base_commit, new_commit, &diff_entries, FALSE);
     if (rc < 0) {
+        *diff_err = TRUE;
+        g_list_free_full (diff_entries, (GDestroyNotify)diff_entry_free);
         seaf_warning ("Failed to check invalid path.\n");
-        return FALSE;
+        return TRUE;
     }
 
     GList *ptr;
@@ -1284,6 +1321,9 @@ include_invalid_path (SeafCommit *base_commit, SeafCommit *new_commit) {
                 break;
             }
         } else {
+            if (diff_entry->status == DIFF_STATUS_DELETED || diff_entry->status == DIFF_STATUS_DIR_DELETED) {
+                continue;
+            }
             if (should_ignore(diff_entry->name)) {
                 ret = TRUE;
                 break;
@@ -1291,6 +1331,7 @@ include_invalid_path (SeafCommit *base_commit, SeafCommit *new_commit) {
         }
     }
 
+    g_list_free_full (diff_entries, (GDestroyNotify)diff_entry_free);
     return ret;
 }
 
@@ -1351,8 +1392,12 @@ put_update_branch_cb (evhtp_request_t *req, void *arg)
         goto out;
     }
 
-    if (include_invalid_path (base, new_commit)) {
-        evhtp_send_reply (req, EVHTP_RES_BADREQ);
+    gboolean diff_err = FALSE;
+    if (include_invalid_path (base, new_commit, &diff_err)) {
+        if (diff_err)
+            evhtp_send_reply (req, EVHTP_RES_SERVERR);
+        else
+            evhtp_send_reply (req, EVHTP_RES_BADREQ);
         goto out;
     }
 
@@ -1488,12 +1533,8 @@ head_commits_multi_cb (evhtp_request_t *req, void *arg)
             g_string_append_printf (id_list_str, ",'%s'", json_string_value(id));
     }
 
-    if (seaf_db_type (seaf->db) == SEAF_DB_TYPE_MYSQL)
-        sql = g_strdup_printf ("SELECT repo_id, commit_id FROM Branch WHERE name='master' AND repo_id IN (%s) LOCK IN SHARE MODE",
-                                id_list_str->str);
-    else
-        sql = g_strdup_printf ("SELECT repo_id, commit_id FROM Branch WHERE name='master' AND repo_id IN (%s)",
-                                id_list_str->str);
+    sql = g_strdup_printf ("SELECT repo_id, commit_id FROM Branch WHERE name='master' AND repo_id IN (%s)",
+                           id_list_str->str);
     commit_id_map = json_object();
     if (seaf_db_statement_foreach_row (seaf->db, sql,
                                        collect_head_commit_ids, commit_id_map, 0) < 0) {
@@ -1596,6 +1637,7 @@ put_commit_cb (evhtp_request_t *req, void *arg)
     char *commit_id = parts[3];
     char *username = NULL;
     void *data = NULL;
+    SeafCommit *commit = NULL;
 
     int token_status = validate_token (htp_server, req, repo_id, &username, FALSE);
     if (token_status != EVHTP_RES_OK) {
@@ -1624,7 +1666,7 @@ put_commit_cb (evhtp_request_t *req, void *arg)
     }
 
     evbuffer_remove (req->buffer_in, data, con_len);
-    SeafCommit *commit = seaf_commit_from_data (commit_id, (char *)data, con_len);
+    commit = seaf_commit_from_data (commit_id, (char *)data, con_len);
     if (!commit) {
         evhtp_send_reply (req, EVHTP_RES_BADREQ);
         goto out;
@@ -1655,9 +1697,9 @@ put_commit_cb (evhtp_request_t *req, void *arg)
             evhtp_send_reply (req, EVHTP_RES_OK);
         g_free (token);
     }
-    seaf_commit_unref (commit);
 
 out:
+    seaf_commit_unref (commit);
     g_free (username);
     g_free (data);
     g_strfreev (parts);
@@ -2253,6 +2295,11 @@ put_send_block_cb (evhtp_request_t *req, void *arg)
         goto out;
     }
 
+    if (!is_object_id_valid (block_id)) {
+        evhtp_send_reply (req, EVHTP_RES_BADREQ);
+        goto out;
+    }
+
     store_id = get_repo_store_id (htp_server, repo_id);
     if (!store_id) {
         evhtp_send_reply (req, EVHTP_RES_SERVERR);
@@ -2260,7 +2307,7 @@ put_send_block_cb (evhtp_request_t *req, void *arg)
     }
 
     int blk_len = evbuffer_get_length (req->buffer_in);
-    if (blk_len == 0) {
+    if (blk_len <= 0) {
         evhtp_send_reply (req, EVHTP_RES_BADREQ);
         goto out;
     }
@@ -2278,6 +2325,17 @@ put_send_block_cb (evhtp_request_t *req, void *arg)
     }
 
     evbuffer_remove (req->buffer_in, blk_con, blk_len);
+
+    unsigned char sha1[20];
+    char actual_id[41];
+    calculate_sha1 (sha1, (const char *)blk_con, blk_len);
+    rawdata_to_hex (sha1, actual_id, 20);
+    if (strcmp (actual_id, block_id) != 0) {
+        seaf_warning ("Block id %.8s:%s doesn't match actual id %s.\n",
+                      store_id, block_id, actual_id);
+        evhtp_send_reply (req, EVHTP_RES_BADREQ);
+        goto out;
+    }
 
     BlockHandle *blk_handle = NULL;
     blk_handle = seaf_block_manager_open_block (seaf->block_mgr,
@@ -2451,6 +2509,7 @@ post_recv_fs_cb (evhtp_request_t *req, void *arg)
     char *store_id = NULL;
     char *username = NULL;
     FsHdr *hdr = NULL;
+    ZlibStream *stream = NULL;
 
     int token_status = validate_token (htp_server, req, repo_id, &username, FALSE);
     if (token_status != EVHTP_RES_OK) {
@@ -2483,9 +2542,15 @@ post_recv_fs_cb (evhtp_request_t *req, void *arg)
         goto out;
     }
 
+    stream = seaf_zlib_stream_new ();
+    if (!stream) {
+        evhtp_send_reply (req, EVHTP_RES_SERVERR);
+        goto out;
+    }
+
     char obj_id[41];
     void *obj_con = NULL;
-    int con_len;
+    guint32 con_len;
 
     while (fs_con_len > 0) {
         if (fs_con_len < sizeof(FsHdr)) {
@@ -2505,6 +2570,13 @@ post_recv_fs_cb (evhtp_request_t *req, void *arg)
             break;
         }
 
+        if (con_len == 0 || con_len > (guint32)fs_con_len - sizeof(FsHdr)) {
+            seaf_warning ("Bad fs object content size from %.8s:%s.\n",
+                          repo_id, username);
+            evhtp_send_reply (req, EVHTP_RES_BADREQ);
+            break;
+        }
+
         obj_con = g_new0 (char, con_len);
         if (!obj_con) {
             evhtp_send_reply (req, EVHTP_RES_SERVERR);
@@ -2516,6 +2588,15 @@ post_recv_fs_cb (evhtp_request_t *req, void *arg)
             fs_con_len -= (con_len + sizeof(FsHdr));
             g_free (obj_con);
             continue;
+        }
+
+        if (seaf_zlib_stream_verify (stream, (const guint8 *)obj_con,
+                                     con_len, obj_id) < 0) {
+            seaf_warning ("Fs object %.8s:%s id doesn't match content.\n",
+                          store_id, obj_id);
+            g_free (obj_con);
+            evhtp_send_reply (req, EVHTP_RES_BADREQ);
+            break;
         }
 
         if (seaf_obj_store_write_obj (seaf->fs_mgr->obj_store,
@@ -2537,6 +2618,7 @@ post_recv_fs_cb (evhtp_request_t *req, void *arg)
     }
 
 out:
+    seaf_zlib_stream_free (stream);
     g_free (store_id);
     g_free (hdr);
     g_free (username);

@@ -1068,11 +1068,16 @@ retry:
         goto out;
     }
 
-    char new_magic[65], new_pwd_hash[65], new_random_key[97];
+    char new_magic[65], new_pwd_hash[65] = {0}, new_random_key[97];
 
     if (repo->pwd_hash_algo) {
-        seafile_generate_pwd_hash (repo->enc_version, repo_id, new_passwd, repo->salt,
-                                   repo->pwd_hash_algo, repo->pwd_hash_params, new_pwd_hash);
+        if (seafile_generate_pwd_hash (repo->enc_version, repo_id, new_passwd, repo->salt,
+                                       repo->pwd_hash_algo, repo->pwd_hash_params, new_pwd_hash) < 0) {
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_INTERNAL,
+                         "Failed to generate password hash");
+            ret = -1;
+            goto out;
+        }
     } else {
         seafile_generate_magic (repo->enc_version, repo_id, new_passwd, repo->salt,
                                 new_magic);
@@ -1229,7 +1234,7 @@ retry:
         if (seafile_pwd_hash_verify_repo_passwd (repo->enc_version, repo_id, passwd, repo->salt,
                                                  repo->pwd_hash, repo->pwd_hash_algo, repo->pwd_hash_params) < 0) {
             g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Incorrect password");
-            ret = 1;
+            ret = -1;
             goto out;
         }
     } else {
@@ -1253,8 +1258,13 @@ retry:
 
     char new_pwd_hash[65]= {0};
 
-    seafile_generate_pwd_hash (repo->enc_version, repo_id, passwd, repo->salt,
-                               pwd_hash_algo, pwd_hash_params, new_pwd_hash);
+    if (seafile_generate_pwd_hash (repo->enc_version, repo_id, passwd, repo->salt,
+                                   pwd_hash_algo, pwd_hash_params, new_pwd_hash) < 0) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Failed to generate password hash");
+        ret = -1;
+        goto out;
+    }
 
     // To prevent clients that have already synced this repo from overwriting the modified encryption algorithm,
     // delete all sync tokens.
@@ -2734,7 +2744,7 @@ seafile_post_multi_files (const char *repo_id,
                                         paths_json,
                                         user,
                                         replace_existed,
-                                        0,
+                                        NULL,
                                         &ret_json,
                                         NULL,
                                         error);
@@ -3193,12 +3203,22 @@ out:
 GObject *
 seafile_get_copy_task (const char *task_id, GError **error)
 {
+    if (!task_id) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Missing task ID");
+        return NULL;
+    }
+
     return (GObject *)seaf_copy_manager_get_task (seaf->copy_mgr, task_id);
 }
 
 int
 seafile_cancel_copy_task (const char *task_id, GError **error)
 {
+    if (!task_id) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Missing task ID");
+        return -1;
+    }
+
     return seaf_copy_manager_cancel_task (seaf->copy_mgr, task_id);
 }
 
@@ -4338,6 +4358,34 @@ seafile_get_virtual_repo (const char *origin_repo,
     return repo_obj;
 }
 
+int
+seafile_set_base_commit (const char *repo_id,
+                         const char *base_commit,
+                         GError **error)
+{
+    if (!repo_id || !base_commit || !is_uuid_valid (repo_id) ||
+        !is_object_id_valid (base_commit)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Invalid arguments");
+        return -1;
+    }
+
+    SeafVirtRepo *vinfo = seaf_repo_manager_get_virtual_repo_info (seaf->repo_mgr,
+                                                                    repo_id);
+    if (!vinfo) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Virtual repo not found");
+        return -1;
+    }
+
+    seaf_repo_manager_set_virtual_repo_base_commit_path (seaf->repo_mgr,
+                                                         repo_id, base_commit,
+                                                         vinfo->path);
+
+    seaf_virtual_repo_info_free (vinfo);
+    return 0;
+}
+
 /* System default library */
 
 char *
@@ -4828,6 +4876,7 @@ seafile_search_files_by_path (const char *repo_id, const char *path, const char 
         g_free (sr->path);
         g_free (sr);
     }
+    g_list_free (file_list);
 
     return g_list_reverse (ret);
 }

@@ -15,10 +15,29 @@ numbers refer to haiwen/seafile (issues are disabled on seafile-server).
 Not changed: #3119 (quota refusal uses HTTP 443). Desktop clients depend on
 443 (`HTTP_NO_QUOTA`), so changing it would break them.
 
+## Fixes taken from upstream
+
+The branch also holds the fixes upstream made after 13.0.32, up to `61e09ed`
+(2026-12-21), and the ones from its open fix branches that are not released yet
+(`fix_uaf`, `add_pd_lock`, `check_perm`, `check_quota`, `check_block_and_fs`,
+`fix_sql_injec`, `fix_stack_leak`, `fix_check_err`, `diff_limit` and some smaller
+ones). Different from upstream:
+
+- `check_perm` refuses every commit whose encryption settings differ from the
+  head. A client with edits from before a password change could then never sync
+  again. Here only a commit that becomes the head as it is gets checked, because a
+  merge uses the current settings anyway.
+- The Go RPC connection pool opens a new connection when a pooled one was closed
+  by a seaf-server restart.
+- GC still cleans libraries that keep all history (upstream skips them), so blocks
+  of aborted uploads are removed.
+- Left out: the removal of the LDAP code (Seahub 13 still calls it) and the new
+  log rotation.
+
 ## Docker image
 
 `docker/Dockerfile` builds the official `seafileltd/seafile-mc:13.0.32` image with
-this fork's `seaf-server` (C fileserver included), `seafserv-gc` and Go `fileserver`
+this fork's `seaf-server` (C fileserver included), `seafserv-gc`, `seaf-fsck` and Go `fileserver`
 swapped in, plus two startup fixes:
 
 - The container exits when startup fails (DB not ready, seaf-server crash). Upstream

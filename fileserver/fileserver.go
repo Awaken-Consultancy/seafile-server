@@ -2,6 +2,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -346,7 +347,7 @@ func rpcClientInit() {
 	} else {
 		pipePath = filepath.Join(absDataDir, "seafile.sock")
 	}
-	rpcclient = searpc.Init(pipePath, "seafserv-threaded-rpcserver")
+	rpcclient = searpc.Init(pipePath, "seafserv-threaded-rpcserver", 10)
 }
 
 func newHTTPRouter() *mux.Router {
@@ -367,7 +368,7 @@ func newHTTPRouter() *mux.Router {
 	r.Handle("/f/{.*}{slash:\\/?}", appHandler(accessLinkCB))
 	//r.Handle("/d/{.*}", appHandler(accessDirLinkCB))
 
-	r.Handle("/repos/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/files/{filepath:.*}", appHandler(accessV2CB))
+	r.Handle("/repos/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/files/{filepath:(?s).*}", appHandler(accessV2CB))
 
 	// file syncing api
 	r.Handle("/repo/{repoid:[\\da-z]{8}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{4}-[\\da-z]{12}}/permission-check{slash:\\/?}",
@@ -448,14 +449,23 @@ func RecoverWrapper(f func()) {
 	f()
 }
 
+func isAuthorizedProfileRequest(r *http.Request) bool {
+	if !option.EnableProfiling || strings.TrimSpace(option.ProfilePassword) == "" {
+		return false
+	}
+	password := r.URL.Query().Get("password")
+	if password == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(password), []byte(option.ProfilePassword)) == 1
+}
+
 type profileHandler struct {
 	pHandler http.Handler
 }
 
 func (p *profileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	queries := r.URL.Query()
-	password := queries.Get("password")
-	if !option.EnableProfiling || password != option.ProfilePassword {
+	if !isAuthorizedProfileRequest(r) {
 		http.Error(w, "", http.StatusUnauthorized)
 		return
 	}
@@ -467,9 +477,7 @@ type traceHandler struct {
 }
 
 func (p *traceHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	queries := r.URL.Query()
-	password := queries.Get("password")
-	if !option.EnableProfiling || password != option.ProfilePassword {
+	if !isAuthorizedProfileRequest(r) {
 		http.Error(w, "", http.StatusUnauthorized)
 		return
 	}

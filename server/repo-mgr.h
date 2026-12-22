@@ -331,7 +331,7 @@ seaf_repo_manager_post_multi_files (SeafRepoManager *mgr,
                                     const char *paths_json,
                                     const char *user,
                                     int replace_existed,
-                                    gint64 mtime,
+                                    const gint64 *mtimes,
                                     char **new_ids,
                                     char **task_id,
                                     GError **error);
@@ -790,6 +790,12 @@ SeafVirtRepo *
 seaf_repo_manager_get_virtual_repo_info (SeafRepoManager *mgr,
                                          const char *repo_id);
 
+void
+seaf_repo_manager_set_virtual_repo_base_commit_path (SeafRepoManager *mgr,
+                                                     const char *repo_id,
+                                                     const char *base_commit,
+                                                     const char *path);
+
 GList *
 seaf_repo_manager_get_virtual_info_by_origin (SeafRepoManager *mgr,
                                               const char *origin_repo);
@@ -949,7 +955,7 @@ post_files_and_gen_commit (GList *filenames,
                           const char *canon_path,
                           GList *id_list,
                           GList *size_list,
-                          gint64 mtime,
+                          const gint64 *mtimes,
                           char *last_gc_id,
                           GError **error);
 

@@ -16,6 +16,9 @@ type Client struct {
 	pipePath string
 	// RPC service name
 	Service string
+
+	pool    chan *net.UnixConn
+	maxConn int
 }
 
 type request struct {
@@ -24,10 +27,13 @@ type request struct {
 }
 
 // Init initializes rpc client.
-func Init(pipePath string, service string) *Client {
+func Init(pipePath string, service string, maxConn int) *Client {
 	client := new(Client)
 	client.pipePath = pipePath
 	client.Service = service
+
+	client.maxConn = maxConn
+	client.pool = make(chan *net.UnixConn, maxConn)
 
 	return client
 }
@@ -37,25 +43,30 @@ func Init(pipePath string, service string) *Client {
 // The true returned type can be int32, int64, string, struct (object), list of struct (objects) or JSON
 func (c *Client) Call(funcname string, params ...interface{}) (interface{}, error) {
 	// TODO: use reflection to compose requests and parse results.
-	var unixAddr *net.UnixAddr
-	unixAddr, err := net.ResolveUnixAddr("unix", c.pipePath)
+
+	conn, pooled, err := c.getConn()
 	if err != nil {
-		err := fmt.Errorf("failed to resolve unix addr when calling rpc : %v", err)
 		return nil, err
 	}
 
-	conn, err := net.DialUnix("unix", nil, unixAddr)
-	if err != nil {
-		err := fmt.Errorf("failed to dial unix when calling rpc : %v", err)
-		return nil, err
-	}
-	defer conn.Close()
+	hasErr := false
+	defer func() {
+		if conn == nil {
+			return
+		}
+		if hasErr {
+			conn.Close()
+		} else {
+			c.returnConn(conn)
+		}
+	}()
 
 	var req []interface{}
 	req = append(req, funcname)
 	req = append(req, params...)
 	jsonstr, err := json.Marshal(req)
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("failed to encode rpc call to json : %v", err)
 		return nil, err
 	}
@@ -66,6 +77,7 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 
 	jsonstr, err = json.Marshal(reqHeader)
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("failed to convert object to json : %v", err)
 		return nil, err
 	}
@@ -73,13 +85,25 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 	header := make([]byte, 4)
 	binary.LittleEndian.PutUint32(header, uint32(len(jsonstr)))
 	_, err = conn.Write([]byte(header))
+	if err != nil && pooled {
+		// The server restarted since this connection was pooled. It has not
+		// seen the request, so sending it again is safe.
+		conn.Close()
+		conn, err = c.dial()
+		if err != nil {
+			return nil, err
+		}
+		_, err = conn.Write([]byte(header))
+	}
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("Failed to write rpc request header : %v", err)
 		return nil, err
 	}
 
 	_, err = conn.Write([]byte(jsonstr))
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("Failed to write rpc request body : %v", err)
 		return nil, err
 	}
@@ -88,6 +112,7 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 	buflen := make([]byte, 4)
 	_, err = io.ReadFull(reader, buflen)
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("failed to read response header from rpc server : %v", err)
 		return nil, err
 	}
@@ -96,6 +121,7 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 	msg := make([]byte, retlen)
 	_, err = io.ReadFull(reader, msg)
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("failed to read response body from rpc server : %v", err)
 		return nil, err
 	}
@@ -103,11 +129,13 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 	retlist := make(map[string]interface{})
 	err = json.Unmarshal(msg, &retlist)
 	if err != nil {
+		hasErr = true
 		err := fmt.Errorf("failed to decode rpc response : %v", err)
 		return nil, err
 	}
 
 	if _, ok := retlist["err_code"]; ok {
+		hasErr = true
 		err := fmt.Errorf("searpc server returned error : %v", retlist["err_msg"])
 		return nil, err
 	}
@@ -117,6 +145,37 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 		return ret, nil
 	}
 
+	hasErr = true
 	err = fmt.Errorf("No value returned")
 	return nil, err
+}
+
+func (c *Client) getConn() (conn *net.UnixConn, pooled bool, err error) {
+	select {
+	case conn := <-c.pool:
+		return conn, true, nil
+	default:
+		conn, err := c.dial()
+		return conn, false, err
+	}
+}
+
+func (c *Client) dial() (*net.UnixConn, error) {
+	unixAddr, err := net.ResolveUnixAddr("unix", c.pipePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve unix addr when calling rpc : %w", err)
+	}
+	conn, err := net.DialUnix("unix", nil, unixAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to dial unix when calling rpc : %v", err)
+	}
+	return conn, nil
+}
+
+func (c *Client) returnConn(conn *net.UnixConn) {
+	select {
+	case c.pool <- conn:
+	default:
+		conn.Close()
+	}
 }

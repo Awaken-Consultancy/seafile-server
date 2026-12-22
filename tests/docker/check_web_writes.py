@@ -269,10 +269,11 @@ try:
             (COPY, batch(["x.sdoc"], "/docs"), True),  # SeaDoc images
             (DELETE, batch(["missing", "n.pdf"]), True),  # Seahub deletes what exists
             (DELETE, batch(["missing"]), False), (DELETE, batch(["docs/deep.txt"]), False), (DELETE, batch(["", ".", ".."]), False),
-            (MOVE, batch(["n.csv", "missing"], "/docs"), False), (MOVE, batch(["docs/deep.txt"], "/"), False),
             (COPY, batch(["n.csv"], "/", dst_repo_id=c), False)):
         twin("POST" if path != DELETE else "DELETE", path, body, native=False, changed=changed)
     for path, body, status in (
+            # A missing source moves nothing and is an error (stock 13.0.32 answers success).
+            (MOVE, batch(["n.csv", "missing"], "/docs"), 500), (MOVE, batch(["docs/deep.txt"], "/"), 500),
             (MOVE, batch(["docs"], "/docs/sub"), 500), (COPY, batch(["docs"], "/docs/sub"), 500),
             (COPY, batch(["n.csv"], "/nowhere"), 404), (MOVE, batch(["n.csv"], "/", "/nowhere"), 404),
             (DELETE, batch(["n.csv"], src="/nowhere"), 404), (DELETE, batch([]), 400), (MOVE, batch([], "/docs"), 400)):

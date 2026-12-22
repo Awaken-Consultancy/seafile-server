@@ -37,6 +37,7 @@ import (
 	"github.com/haiwen/seafile-server/fileserver/option"
 	"github.com/haiwen/seafile-server/fileserver/repomgr"
 	"github.com/haiwen/seafile-server/fileserver/utils"
+	"github.com/haiwen/seafile-server/fileserver/workerpool"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 	"golang.org/x/text/unicode/norm"
@@ -49,7 +50,10 @@ const (
 	duplicateNamesCount             = 1000
 )
 
-var blockMapCacheTable sync.Map
+var (
+	blockMapCacheTable sync.Map
+	indexFilePool      *workerpool.WorkPool
+)
 
 // Dirents is an alias for slice of SeafDirent.
 type Dirents []*fsmgr.SeafDirent
@@ -72,6 +76,8 @@ func fileopInit() {
 			removeFileopExpireCache()
 		}
 	})
+
+	indexFilePool = workerpool.CreateWorkerPool(indexFileWorker, int(option.MaxIndexingFiles))
 }
 
 func initUpload() {
@@ -116,6 +122,8 @@ func parseContentType(fileName string) string {
 			contentType = "video/mp4"
 		case "webm":
 			contentType = "video/webm"
+		case "mkv":
+			contentType = "video/x-matroska"
 		case "jpeg", "JPEG", "jpg", "JPG":
 			contentType = "image/jpeg"
 		case "png", "PNG":
@@ -506,15 +514,6 @@ func doFileRange(rsp http.ResponseWriter, r *http.Request, repo *repomgr.Repo, f
 
 	setCommonHeaders(rsp, r, operation, fileName)
 
-	//filesize string
-	conLen := fmt.Sprintf("%d", end-start+1)
-	rsp.Header().Set("Content-Length", conLen)
-
-	conRange := fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize)
-	rsp.Header().Set("Content-Range", conRange)
-
-	rsp.WriteHeader(http.StatusPartialContent)
-
 	var blkSize []uint64
 	if file.FileSize > cacheBlockMapThreshold {
 		if v, ok := blockMapCacheTable.Load(file.FileID); ok {
@@ -543,6 +542,24 @@ func doFileRange(rsp http.ResponseWriter, r *http.Request, repo *repomgr.Repo, f
 			blkSize = append(blkSize, uint64(size))
 		}
 	}
+
+	var total uint64
+	for _, size := range blkSize {
+		total += size
+	}
+	if total <= start {
+		err := errors.New("file size doesn't match the sum of block's size")
+		return &appError{err, "", http.StatusInternalServerError}
+	}
+
+	//filesize string
+	conLen := fmt.Sprintf("%d", end-start+1)
+	rsp.Header().Set("Content-Length", conLen)
+
+	conRange := fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize)
+	rsp.Header().Set("Content-Range", conRange)
+
+	rsp.WriteHeader(http.StatusPartialContent)
 
 	// Stream only the intersecting bytes, including partial edge blocks.
 	// Keep the original range intact for download accounting.
@@ -649,15 +666,59 @@ func setCommonHeaders(rsp http.ResponseWriter, r *http.Request, operation, fileN
 		operation == "downloadblks" {
 		// Since the file name downloaded by safari will be garbled, we need to encode the filename.
 		// Safari cannot parse unencoded utf8 characters.
-		contFileName = fmt.Sprintf("attachment;filename*=utf-8''%s;filename=\"%s\"", url.PathEscape(fileName), fileName)
+		contFileName = fmt.Sprintf("attachment;filename*=utf-8''%s;filename=\"%s\"", url.PathEscape(fileName), sanitizeHeaderFilename(fileName))
 	} else {
-		contFileName = fmt.Sprintf("inline;filename*=utf-8''%s;filename=\"%s\"", url.PathEscape(fileName), fileName)
+		contFileName = fmt.Sprintf("inline;filename*=utf-8''%s;filename=\"%s\"", url.PathEscape(fileName), sanitizeHeaderFilename(fileName))
 	}
 	rsp.Header().Set("Content-Disposition", contFileName)
 
 	if fileType != "image/jpg" {
 		rsp.Header().Set("X-Content-Type-Options", "nosniff")
 	}
+}
+
+// sanitizeHeaderFilename uses download plus an ASCII extension for non-ASCII names.
+// It replaces bytes disallowed in RFC 9110 quoted-string qdtext with '_'.
+// Refer to https://www.rfc-editor.org/info/rfc9110/#name-quoted-strings.
+func sanitizeHeaderFilename(name string) string {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			ext := filepath.Ext(name)
+			for j := 0; j < len(ext); j++ {
+				if ext[j] >= 0x80 {
+					ext = ""
+					break
+				}
+			}
+			name = "download" + ext
+			break
+		}
+	}
+
+	sanitized := []byte(name)
+	for i := 0; i < len(sanitized); i++ {
+		if !isAllowedHeaderQuotedByte(sanitized[i]) {
+			sanitized[i] = '_'
+		}
+	}
+
+	return string(sanitized)
+}
+
+func isAllowedHeaderQuotedByte(b byte) bool {
+	if b == '\t' {
+		return true
+	}
+
+	if b < 0x20 || b == 0x7f {
+		return false
+	}
+
+	if b == '"' || b == '\\' {
+		return false
+	}
+
+	return true
 }
 
 func accessBlksCB(rsp http.ResponseWriter, r *http.Request) *appError {
@@ -847,7 +908,7 @@ func downloadZipFile(rsp http.ResponseWriter, r *http.Request, data, repoID, use
 
 		// The zip name downloaded by safari will be garbled if we encode the zip name,
 		// because we download zip file using chunk encoding.
-		contFileName := fmt.Sprintf("attachment;filename=\"%s\";filename*=utf-8''%s", zipName, url.PathEscape(zipName))
+		contFileName := fmt.Sprintf("attachment;filename=\"%s\";filename*=utf-8''%s", sanitizeHeaderFilename(zipName), url.PathEscape(zipName))
 		rsp.Header().Set("Content-Disposition", contFileName)
 		rsp.Header().Set("Content-Type", "application/octet-stream")
 
@@ -866,7 +927,7 @@ func downloadZipFile(rsp http.ResponseWriter, r *http.Request, data, repoID, use
 		zipName := fmt.Sprintf("documents-export-%d-%d-%d.zip", now.Year(), now.Month(), now.Day())
 
 		setCommonHeaders(rsp, r, "download", zipName)
-		contFileName := fmt.Sprintf("attachment;filename=\"%s\";filename*=utf8''%s", zipName, url.PathEscape(zipName))
+		contFileName := fmt.Sprintf("attachment;filename=\"%s\";filename*=utf8''%s", sanitizeHeaderFilename(zipName), url.PathEscape(zipName))
 		rsp.Header().Set("Content-Disposition", contFileName)
 		rsp.Header().Set("Content-Type", "application/octet-stream")
 
@@ -966,6 +1027,11 @@ func parseDirFilelist(repo *repomgr.Repo, obj map[string]interface{}) ([]fsmgr.S
 		}
 
 		if strings.Contains(name, "/") {
+			for _, partName := range strings.Split(name, "/") {
+				if shouldIgnoreFile(partName) {
+					return nil, errors.New("invalid file name")
+				}
+			}
 			rpath := filepath.Join(parentDir, name)
 			dent, err := fsmgr.GetDirentByPath(repo.StoreID, repo.RootID, rpath)
 			if err != nil {
@@ -1077,16 +1143,17 @@ func packFiles(ar *zip.Writer, dirent *fsmgr.SeafDirent, repo *repomgr.Repo, par
 }
 
 type recvData struct {
-	parentDir   string
-	tokenType   string
-	repoID      string
-	user        string
-	rstart      int64
-	rend        int64
-	fsize       int64
-	fileNames   []string
-	files       []string
-	fileHeaders []*multipart.FileHeader
+	parentDir     string
+	ignoreReplace bool
+	tokenType     string
+	repoID        string
+	user          string
+	rstart        int64
+	rend          int64
+	fsize         int64
+	fileNames     []string
+	files         []string
+	fileHeaders   []*multipart.FileHeader
 }
 
 func uploadAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
@@ -1150,6 +1217,23 @@ func normalizeUTF8Path(p string) string {
 	return string(newPath)
 }
 
+func (fsm *recvData) uploadReplace(r *http.Request) (bool, *appError) {
+	if fsm.ignoreReplace {
+		return false, nil
+	}
+
+	replaceStr := r.FormValue("replace")
+	if replaceStr == "" {
+		return false, nil
+	}
+
+	replace, err := strconv.ParseInt(replaceStr, 10, 64)
+	if err != nil || (replace != 0 && replace != 1) {
+		return false, &appError{nil, "Invalid argument replace.\n", http.StatusBadRequest}
+	}
+	return replace == 1, nil
+}
+
 func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bool) *appError {
 	setAccessControl(rsp)
 
@@ -1161,32 +1245,15 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	repoID := fsm.repoID
 	user := fsm.user
 
-	replaceStr := r.FormValue("replace")
-	var replaceExisted bool
-	if replaceStr != "" {
-		replace, err := strconv.ParseInt(replaceStr, 10, 64)
-		if err != nil || (replace != 0 && replace != 1) {
-			msg := "Invalid argument replace.\n"
-			return &appError{nil, msg, http.StatusBadRequest}
-		}
-		if replace == 1 {
-			replaceExisted = true
-		}
+	replaceExisted, appErr := fsm.uploadReplace(r)
+	if appErr != nil {
+		return appErr
 	}
 
 	parentDir := normalizeUTF8Path(r.FormValue("parent_dir"))
 	if parentDir == "" {
 		msg := "No parent_dir given.\n"
 		return &appError{nil, msg, http.StatusBadRequest}
-	}
-
-	lastModifyStr := normalizeUTF8Path(r.FormValue("last_modify"))
-	var lastModify int64
-	if lastModifyStr != "" {
-		t, err := time.Parse(time.RFC3339, lastModifyStr)
-		if err == nil {
-			lastModify = t.Unix()
-		}
 	}
 
 	relativePath := normalizeUTF8Path(r.FormValue("relative_path"))
@@ -1248,6 +1315,25 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
 
+	lastModifyStrs := make([]string, len(fsm.fileNames))
+	if len(fsm.fileNames) == 1 {
+		lastModifyStrs[0] = r.FormValue("last_modify")
+	} else if value := r.FormValue("last_modify_list"); value != "" {
+		lastModifyStrs = strings.Split(value, ",")
+		for i := range lastModifyStrs {
+			lastModifyStrs[i] = strings.Trim(lastModifyStrs[i], " \t")
+		}
+		if len(lastModifyStrs) != len(fsm.fileNames) {
+			lastModifyStrs = make([]string, len(fsm.fileNames))
+		}
+	}
+	mtimes := make([]int64, len(fsm.fileNames))
+	for i, value := range lastModifyStrs {
+		if t, err := time.Parse(time.RFC3339, value); err == nil {
+			mtimes[i] = t.Unix()
+		}
+	}
+
 	if err := checkParentDir(repoID, parentDir); err != nil {
 		return err
 	}
@@ -1257,29 +1343,12 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		return &appError{nil, msg, http.StatusForbidden}
 	}
 
-	if err := checkTmpFileList(fsm); err != nil {
-		return err
+	totalSize, appErr := checkTmpFileList(fsm)
+	if appErr != nil {
+		return appErr
 	}
 
-	var contentLen int64
-	if fsm.fsize > 0 {
-		contentLen = fsm.fsize
-	} else {
-		lenstr := r.Header.Get("Content-Length")
-		if lenstr == "" {
-			contentLen = -1
-		} else {
-			tmpLen, err := strconv.ParseInt(lenstr, 10, 64)
-			if err != nil {
-				msg := "Internal error.\n"
-				err := fmt.Errorf("failed to parse content len: %v", err)
-				return &appError{err, msg, http.StatusInternalServerError}
-			}
-			contentLen = tmpLen
-		}
-	}
-
-	ret, err := checkQuota(repoID, contentLen)
+	ret, err := checkQuota(repoID, totalSize)
 	if err != nil {
 		msg := "Internal error.\n"
 		err := fmt.Errorf("failed to check quota: %v", err)
@@ -1295,7 +1364,7 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	}
 
 	if err := postMultiFiles(rsp, r, repoID, newParentDir, user, fsm,
-		replaceExisted, lastModify, isAjax); err != nil {
+		replaceExisted, mtimes, isAjax); err != nil {
 		return err
 	}
 
@@ -1304,7 +1373,7 @@ func doUpload(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		oper = "link-file-upload"
 	}
 
-	sendStatisticMsg(repoID, user, oper, uint64(contentLen))
+	sendStatisticMsg(repoID, user, oper, uint64(totalSize))
 
 	return nil
 }
@@ -1476,6 +1545,12 @@ func mkdirWithParents(repoID, parentDir, newDirPath, user string) error {
 		parentDirCan = getCanonPath(parentDir)
 	}
 
+	gcID, err := repomgr.GetCurrentGCID(repo.StoreID)
+	if err != nil {
+		err := fmt.Errorf("failed to get current gc id: %v", err)
+		return err
+	}
+
 	absPath, dirID, err := checkAndCreateDir(repo, headCommit.RootID, parentDirCan, subFolders)
 	if err != nil {
 		err := fmt.Errorf("failed to check and create dir: %v", err)
@@ -1497,7 +1572,7 @@ func mkdirWithParents(repoID, parentDir, newDirPath, user string) error {
 	}
 
 	buf := fmt.Sprintf("Added directory \"%s\"", relativeDirCan)
-	_, err = genNewCommit(repo, headCommit, rootID, user, buf, true, "", false)
+	_, err = genNewCommit(repo, headCommit, rootID, user, buf, true, gcID, true)
 	if err != nil {
 		err := fmt.Errorf("failed to generate new commit: %v", err)
 		return err
@@ -1671,6 +1746,7 @@ func parseUploadHeaders(r *http.Request) (*recvData, *appError) {
 			return nil, &appError{err, "", http.StatusInternalServerError}
 		}
 		fsm.parentDir = parentDir
+		fsm.ignoreReplace, _ = obj["ignore_replace"].(bool)
 	}
 
 	fsm.tokenType = accessInfo.op
@@ -1693,9 +1769,9 @@ func parseUploadHeaders(r *http.Request) (*recvData, *appError) {
 		if contentLen < 0 {
 			contentLen = 0
 		}
-		if fsm.fsize > 0 {
-			contentLen = fsm.fsize
-		}
+	}
+	if fsm.fsize > 0 {
+		contentLen = fsm.fsize
 	}
 	if err := checkQuotaByContentLength(r, repoID, contentLen); err != nil {
 		return nil, err
@@ -1741,7 +1817,7 @@ func checkFileSizeByContentLength(r *http.Request, contentLen int64) *appError {
 	return nil
 }
 
-func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user string, fsm *recvData, replace bool, lastModify int64, isAjax bool) *appError {
+func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir, user string, fsm *recvData, replace bool, mtimes []int64, isAjax bool) *appError {
 
 	fileNames := fsm.fileNames
 	files := fsm.files
@@ -1815,7 +1891,7 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 		}
 	}
 
-	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, lastModify, gcID)
+	retStr, err := postFilesAndGenCommit(fileNames, repo.ID, user, canonPath, replace, ids, sizes, mtimes, gcID)
 	if err != nil {
 		if errors.Is(err, ErrGCConflict) {
 			return &appError{nil, "GC Conflict.\n", http.StatusConflict}
@@ -1875,7 +1951,7 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 	return false
 }
 
-func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, lastModify int64, lastGCID string) (string, error) {
+func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath string, replace bool, ids []string, sizes []int64, mtimes []int64, lastGCID string) (string, error) {
 	handleConncurrentUpdate := true
 	if !replace {
 		handleConncurrentUpdate = false
@@ -1890,7 +1966,6 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 		err := fmt.Errorf("failed to get head commit for repo %s", repo.ID)
 		return "", err
 	}
-	var names []string
 	var retryCnt int
 
 	var dents []*fsmgr.SeafDirent
@@ -1899,7 +1974,7 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 			break
 		}
 		mode := (syscall.S_IFREG | 0644)
-		mtime := lastModify
+		mtime := mtimes[i]
 		if mtime <= 0 {
 			mtime = time.Now().Unix()
 		}
@@ -1908,6 +1983,8 @@ func postFilesAndGenCommit(fileNames []string, repoID string, user, canonPath st
 	}
 
 retry:
+	var names []string
+
 	rootID, err := doPostMultiFiles(repo, headCommit.RootID, canonPath, dents, user, replace, &names)
 	if err != nil {
 		err := fmt.Errorf("failed to post files to %s in repo %s", canonPath, repo.ID)
@@ -2065,6 +2142,11 @@ func fastForwardOrMerge(user, token string, repo *repomgr.Repo, base, newCommit 
 		if retryCnt < 3 {
 			random := rand.Intn(10) + 1
 			time.Sleep(time.Duration(random*100) * time.Millisecond)
+			repoID := repo.ID
+			repo = repomgr.Get(repoID)
+			if repo == nil {
+				return fmt.Errorf("repo %s doesn't exist", repoID)
+			}
 			retryCnt++
 		} else {
 			err = fmt.Errorf("stop updating repo %s after 3 retries", repo.ID)
@@ -2124,6 +2206,9 @@ func genCommitNeedRetry(repo *repomgr.Repo, base *commitmgr.Commit, commit *comm
 			return false, err
 		}
 	} else {
+		if err := validateCommit(commit, currentHead); err != nil {
+			return false, err
+		}
 		mergedCommit = commit
 	}
 
@@ -2456,9 +2541,12 @@ func nameExists(entries []*fsmgr.SeafDirent, fileName string) bool {
 }
 
 func shouldIgnore(fileName string) bool {
+	if fileName == "" {
+		return true
+	}
 	parts := strings.Split(fileName, "/")
 	for _, name := range parts {
-		if name == ".." {
+		if name == "." || name == ".." {
 			return true
 		}
 	}
@@ -2493,6 +2581,48 @@ func indexContext(r *http.Request) context.Context {
 }
 
 func indexBlocks(ctx context.Context, repoID string, version int, filePath string, handler *multipart.FileHeader, cryptKey *seafileCrypt) (string, int64, error) {
+	req := &indexFileRequest{
+		ctx:      ctx,
+		repoID:   repoID,
+		version:  version,
+		filePath: filePath,
+		handler:  handler,
+		cryptKey: cryptKey,
+	}
+
+	recvChan := make(chan *indexFileResult)
+
+	indexFilePool.AddTask(recvChan, req)
+	result := <-recvChan
+	return result.fileID, result.size, result.err
+}
+
+type indexFileRequest struct {
+	ctx      context.Context
+	repoID   string
+	version  int
+	filePath string
+	handler  *multipart.FileHeader
+	cryptKey *seafileCrypt
+}
+
+type indexFileResult struct {
+	fileID string
+	size   int64
+	err    error
+}
+
+func indexFileWorker(args ...any) error {
+	resChan := args[0].(chan *indexFileResult)
+	req := args[1].(*indexFileRequest)
+
+	ctx := req.ctx
+	repoID := req.repoID
+	version := req.version
+	filePath := req.filePath
+	handler := req.handler
+	cryptKey := req.cryptKey
+
 	var size int64
 	if handler != nil {
 		size = handler.Size
@@ -2500,19 +2630,22 @@ func indexBlocks(ctx context.Context, repoID string, version int, filePath strin
 		f, err := os.Open(filePath)
 		if err != nil {
 			err := fmt.Errorf("failed to open file: %s: %v", filePath, err)
-			return "", -1, err
+			resChan <- &indexFileResult{err: err}
+			return nil
 		}
 		defer f.Close()
 		fileInfo, err := f.Stat()
 		if err != nil {
 			err := fmt.Errorf("failed to stat file %s: %v", filePath, err)
-			return "", -1, err
+			resChan <- &indexFileResult{err: err}
+			return nil
 		}
 		size = fileInfo.Size()
 	}
 
 	if size == 0 {
-		return fsmgr.EmptySha1, 0, nil
+		resChan <- &indexFileResult{fileID: fsmgr.EmptySha1, size: 0}
+		return nil
 	}
 
 	chunkJobs := make(chan chunkingData, 10)
@@ -2547,7 +2680,8 @@ func indexBlocks(ctx context.Context, repoID string, version int, filePath strin
 							_ = result
 						}
 					})
-					return "", -1, result.err
+					resChan <- &indexFileResult{err: result.err}
+					return nil
 				}
 				blkIDs[result.idx] = result.blkID
 			}
@@ -2560,7 +2694,8 @@ func indexBlocks(ctx context.Context, repoID string, version int, filePath strin
 							_ = result
 						}
 					})
-					return "", -1, result.err
+					resChan <- &indexFileResult{err: result.err}
+					return nil
 				}
 				blkIDs[result.idx] = result.blkID
 			}
@@ -2571,10 +2706,12 @@ func indexBlocks(ctx context.Context, repoID string, version int, filePath strin
 	fileID, err := writeSeafile(repoID, version, size, blkIDs)
 	if err != nil {
 		err := fmt.Errorf("failed to write seafile: %v", err)
-		return "", -1, err
+		resChan <- &indexFileResult{err: err}
+		return nil
 	}
 
-	return fileID, size, nil
+	resChan <- &indexFileResult{fileID: fileID, size: size}
+	return nil
 }
 
 func writeSeafile(repoID string, version int, fileSize int64, blkIDs []string) (string, error) {
@@ -2731,15 +2868,15 @@ func writeChunk(repoID string, input []byte, blkSize int64, cryptKey *seafileCry
 	return blkID, nil
 }
 
-func checkTmpFileList(fsm *recvData) *appError {
+func checkTmpFileList(fsm *recvData) (int64, *appError) {
 	var totalSize int64
-	if fsm.rstart >= 0 {
+	if len(fsm.files) > 0 {
 		for _, tmpFile := range fsm.files {
 			fileInfo, err := os.Stat(tmpFile)
 			if err != nil {
 				msg := "Internal error.\n"
 				err := fmt.Errorf("[upload] Failed to stat temp file %s", tmpFile)
-				return &appError{err, msg, http.StatusInternalServerError}
+				return 0, &appError{err, msg, http.StatusInternalServerError}
 			}
 			totalSize += fileInfo.Size()
 		}
@@ -2751,10 +2888,10 @@ func checkTmpFileList(fsm *recvData) *appError {
 
 	if option.MaxUploadSize > 0 && uint64(totalSize) > option.MaxUploadSize {
 		msg := "File size is too large.\n"
-		return &appError{nil, msg, seafHTTPResTooLarge}
+		return 0, &appError{nil, msg, seafHTTPResTooLarge}
 	}
 
-	return nil
+	return totalSize, nil
 }
 
 func checkParentDir(repoID string, parentDir string) *appError {
@@ -2931,6 +3068,12 @@ func updateDir(repoID, dirPath, newDirID, user, headID string) (string, error) {
 
 	newDent := fsmgr.NewDirent(newDirID, dirName, (syscall.S_IFDIR | 0644), time.Now().Unix(), "", 0)
 
+	gcID, err := repomgr.GetCurrentGCID(repo.StoreID)
+	if err != nil {
+		err := fmt.Errorf("failed to get current gc id: %v", err)
+		return "", err
+	}
+
 	rootID, err := doPutFile(repo, headCommit.RootID, canonPath, newDent)
 	if err != nil || rootID == "" {
 		err := fmt.Errorf("failed to put file")
@@ -2942,7 +3085,7 @@ func updateDir(repoID, dirPath, newDirID, user, headID string) (string, error) {
 		commitDesc = "Auto merge by system"
 	}
 
-	newCommitID, err := genNewCommit(repo, headCommit, rootID, user, commitDesc, true, "", false)
+	newCommitID, err := genNewCommit(repo, headCommit, rootID, user, commitDesc, true, gcID, true)
 	if err != nil {
 		err := fmt.Errorf("failed to generate new commit: %v", err)
 		return "", err
@@ -3180,29 +3323,12 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 		return err
 	}
 
-	if err := checkTmpFileList(fsm); err != nil {
-		return err
+	totalSize, appErr := checkTmpFileList(fsm)
+	if appErr != nil {
+		return appErr
 	}
 
-	var contentLen int64
-	if fsm.fsize > 0 {
-		contentLen = fsm.fsize
-	} else {
-		lenstr := r.Header.Get("Content-Length")
-		if lenstr == "" {
-			contentLen = -1
-		} else {
-			tmpLen, err := strconv.ParseInt(lenstr, 10, 64)
-			if err != nil {
-				msg := "Internal error.\n"
-				err := fmt.Errorf("failed to parse content len: %v", err)
-				return &appError{err, msg, http.StatusInternalServerError}
-			}
-			contentLen = tmpLen
-		}
-	}
-
-	ret, err := checkQuota(repoID, contentLen)
+	ret, err := checkQuota(repoID, totalSize)
 	if err != nil {
 		msg := "Internal error.\n"
 		err := fmt.Errorf("failed to check quota: %v", err)
@@ -3215,8 +3341,12 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 
 	headIDs, ok := r.Form["head"]
 	var headID string
-	if ok {
+	if ok && len(headIDs) > 0 {
 		headID = headIDs[0]
+		if headID != "" && !utils.IsObjectIDValid(headID) {
+			msg := "Invalid head commit id.\n"
+			return &appError{nil, msg, http.StatusBadRequest}
+		}
 	}
 
 	if err := putFile(rsp, r, repoID, parentDir, user, fileName, fsm, headID, lastModify, isAjax); err != nil {
@@ -3224,7 +3354,7 @@ func doUpdate(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isAjax bo
 	}
 
 	oper := "web-file-upload"
-	sendStatisticMsg(repoID, user, oper, uint64(contentLen))
+	sendStatisticMsg(repoID, user, oper, uint64(totalSize))
 
 	return nil
 }
@@ -3431,17 +3561,9 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 	repoID := fsm.repoID
 	user := fsm.user
 
-	replaceStr := r.FormValue("replace")
-	var replaceExisted bool
-	if replaceStr != "" {
-		replace, err := strconv.ParseInt(replaceStr, 10, 64)
-		if err != nil || (replace != 0 && replace != 1) {
-			msg := "Invalid argument replace.\n"
-			return &appError{nil, msg, http.StatusBadRequest}
-		}
-		if replace == 1 {
-			replaceExisted = true
-		}
+	replaceExisted, appErr := fsm.uploadReplace(r)
+	if appErr != nil {
+		return appErr
 	}
 
 	parentDir := normalizeUTF8Path(r.FormValue("parent_dir"))
@@ -3529,6 +3651,11 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 }
 
 func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fileSize int64, replace bool, lastModify int64) (string, *appError) {
+	if fileSize < 0 {
+		msg := "Invalid file size.\n"
+		return "", &appError{nil, msg, http.StatusBadRequest}
+	}
+
 	repo := repomgr.Get(repoID)
 	if repo == nil {
 		msg := "Failed to get repo.\n"
@@ -3560,6 +3687,13 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 	if err != nil {
 		err := fmt.Errorf("failed to decode data to json: %v", err)
 		return "", &appError{err, "", http.StatusInternalServerError}
+	}
+
+	for _, blkID := range blkIDs {
+		if !utils.IsObjectIDValid(blkID) {
+			msg := fmt.Sprintf("block id %s is invalid.\n", blkID)
+			return "", &appError{nil, msg, http.StatusBadRequest}
+		}
 	}
 
 	appErr := checkQuotaBeforeCommitBlocks(repo.StoreID, blkIDs)
@@ -3691,28 +3825,28 @@ func doUploadRawBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *a
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
 
-	if err := checkTmpFileList(fsm); err != nil {
-		return err
+	totalSize, appErr := checkTmpFileList(fsm)
+	if appErr != nil {
+		return appErr
+	}
+
+	ret, err := checkQuota(repoID, totalSize)
+	if err != nil {
+		msg := "Internal error.\n"
+		err := fmt.Errorf("failed to check quota: %v", err)
+		return &appError{err, msg, http.StatusInternalServerError}
+	}
+	if ret == 1 {
+		msg := "Out of quota.\n"
+		return &appError{nil, msg, seafHTTPResNoQuota}
 	}
 
 	if err := postBlocks(repoID, user, fsm); err != nil {
 		return err
 	}
 
-	var contentLen int64
-	lenstr := r.Header.Get("Content-Length")
-	if lenstr != "" {
-		conLen, err := strconv.ParseInt(lenstr, 10, 64)
-		if err != nil {
-			msg := "Internal error.\n"
-			err := fmt.Errorf("failed to parse content len: %v", err)
-			return &appError{err, msg, http.StatusInternalServerError}
-		}
-		contentLen = conLen
-	}
-
 	oper := "web-file-upload"
-	sendStatisticMsg(repoID, user, oper, uint64(contentLen))
+	sendStatisticMsg(repoID, user, oper, uint64(totalSize))
 
 	rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
 	rsp.Write([]byte("\"OK\""))

@@ -54,9 +54,11 @@ jobs:
           image=seafile-mc:13.0.32-webapi
           python3 tests/docker/check_native.py "$image" --idle
           python3 tests/docker/check_auth.py "$image" --idle
-          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments operations file_views library_views; do
+          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments file_views library_views; do
             python3 "tests/docker/check_${suite}.py" "$image"
           done
+          # Reads and restores the server's files, which belong to root on Linux.
+          sudo python3 tests/docker/check_operations.py "$image"
       - name: Exercise concurrent transfers against indexed history
         working-directory: seafile-server
         run: python3 tests/docker/bench_load.py seafile-mc:13.0.32-webapi --seconds 60

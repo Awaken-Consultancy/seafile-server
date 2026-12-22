@@ -8,6 +8,7 @@ Add --go-fileserver to test the Go fileserver instead of the default C one.
 Reuses Server/teardown from the sibling seafile repo's tests/disposable/run.py.
 """
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ def multipart(fields, files):
 class Checks:
     def __init__(self, srv):
         self.srv = srv
+        self.tokens = {}
         self.repo = self.new_repo("checks")
 
     def new_repo(self, name):
@@ -139,6 +141,56 @@ class Checks:
         assert gc.returncode == 0 and not left, f"GC exit {gc.returncode}, left {left}"
         return f"{before} stored objects removed"
 
+    def sync(self, repo, method, path, data=None):
+        """One request of the desktop client's sync protocol; returns (status, body)."""
+        if repo not in self.tokens:
+            self.tokens[repo] = self.srv.api("GET", f"/api2/repos/{repo}/download-info/")["token"]
+        try:
+            return 200, self.srv.api(method, f"/seafhttp/repo/{repo}/{path}", data, auth=False, raw=True,
+                                     headers={"Seafile-Repo-Token": self.tokens[repo]})
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def damaged_block_refused(self):
+        """A block whose content does not match its ID must not be stored."""
+        data = os.urandom(4096)
+        path = f"block/{hashlib.sha1(data).hexdigest()}"
+        status, _ = self.sync(self.repo, "PUT", path, data[:-1] + bytes([data[-1] ^ 1]))
+        assert status == 400, f"damaged block answered {status}"
+        assert self.sync(self.repo, "GET", path)[0] != 200, "damaged block was stored"
+        assert self.sync(self.repo, "PUT", path, data)[0] == 200, "good block refused"
+        assert self.sync(self.repo, "GET", path) == (200, data), "good block not readable"
+        return "damaged block refused, good one stored"
+
+    def edits_survive_password_change(self):
+        """A client may upload edits made before a password change, but not replace the encryption settings."""
+        repo = self.srv.api("POST", "/api2/repos/", b"name=locked&passwd=first-pass")["repo_id"]
+
+        def head():
+            commit = json.loads(self.sync(repo, "GET", "commit/HEAD")[1])["head_commit_id"]
+            return json.loads(self.sync(repo, "GET", f"commit/{commit}")[1])
+
+        def push(commit):
+            commit = {**commit, "commit_id": secrets.token_hex(20)}
+            status, body = self.sync(repo, "PUT", f"commit/{commit['commit_id']}", json.dumps(commit).encode())
+            assert status == 200, f"commit upload answered {status}: {body[:200]!r}"
+            return self.sync(repo, "PUT", f"commit/HEAD?head={commit['commit_id']}")[0]
+
+        old = head()
+        self.srv.api("PUT", f"/api/v2.1/repos/{repo}/set-password/",
+                     b"operation=change-password&old_password=first-pass&new_password=second-pass")
+        new = head()
+        assert new["magic"] != old["magic"], "password was not changed"
+        # The client's next commit still carries the settings it knew.
+        status = push({**old, "parent_id": old["commit_id"]})
+        assert status == 200, f"edit made before the password change answered {status}"
+        merged = head()
+        assert merged["commit_id"] != new["commit_id"], "edit was not merged"
+        assert (merged["magic"], merged["key"]) == (new["magic"], new["key"]), "merge restored the old password"
+        status = push({**merged, "parent_id": merged["commit_id"], "magic": old["magic"], "key": old["key"]})
+        assert status != 200 and head()["commit_id"] == merged["commit_id"], f"new encryption settings accepted ({status})"
+        return "old edit merged with the new password, foreign settings refused"
+
     def filehistory_index(self):
         """Startup adds the FileHistory index the shipped SQL forgets."""
         r = self.exec("python3", "/scripts/ensure_indexes.py")
@@ -167,7 +219,8 @@ def main():
                    timeout=120, interval=1)
         checks = Checks(srv)
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
-                     "upload_survives_disconnect", "gc_removes_deleted_library", "filehistory_index"):
+                     "upload_survives_disconnect", "gc_removes_deleted_library",
+                     "damaged_block_refused", "edits_survive_password_change", "filehistory_index"):
             try:
                 results[name] = ("PASS", getattr(checks, name)())
             except Exception as e:

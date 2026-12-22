@@ -390,6 +390,20 @@ seaf_compress (guint8 *input, int inlen, guint8 **output, int *outlen);
 int
 seaf_decompress (guint8 *input, int inlen, guint8 **output, int *outlen);
 
+typedef struct ZlibStream ZlibStream;
+
+ZlibStream *
+seaf_zlib_stream_new (void);
+
+void
+seaf_zlib_stream_free (ZlibStream *stream);
+
+int
+seaf_zlib_stream_verify (ZlibStream *stream,
+                         const guint8 *input,
+                         guint32 inlen,
+                         const char *obj_id);
+
 char*
 format_dir_path (const char *path);
 
@@ -415,6 +429,8 @@ get_canonical_path (const char *path);
 /* Remove a two-level object/block store dir. Returns -1 if anything is
  * left behind, so callers can retry later. A missing dir is success. */
 int
-seaf_remove_store_dir (const char *store_dir);
+seaf_remove_store_dir (const char *store_dir, const char *store_id,
+                       void (*progress_cb) (const char *, guint64, void *),
+                       void *user_data);
 
 #endif

@@ -257,6 +257,9 @@ should_ignore_file(const char *filename, void *data)
 {
     /* GPatternSpec **spec = ignore_patterns; */
 
+    if (!filename || filename[0] == '\0')
+        return TRUE;
+
     char **components = g_strsplit (filename, "/", -1);
     int n_comps = g_strv_length (components);
     int j = 0;
@@ -264,7 +267,7 @@ should_ignore_file(const char *filename, void *data)
 
     for (; j < n_comps; ++j) {
         file_name = components[j];
-        if (g_strcmp0(file_name, "..") == 0) {
+        if (g_strcmp0(file_name, ".") == 0 || g_strcmp0(file_name, "..") == 0) {
             g_strfreev (components);
             return TRUE;
         }
@@ -593,8 +596,8 @@ seaf_repo_manager_del_repo (SeafRepoManager *mgr,
         return -1;
     }
     if (!head_commit) {
-        // head commit is missing, del repo directly
-        goto del_repo;
+        // head commit is missing, repo has beed deleted.
+        return 0;
     }
 
     if (add_deleted_repo_to_trash (mgr, repo_id, head_commit) < 0) {
@@ -638,9 +641,10 @@ del_repo:
     }
 
     seaf_db_statement_query (mgr->seaf->db,
-                             "DELETE t.*, i.* FROM RepoUserToken t, "
-                             "RepoTokenPeerInfo i WHERE t.token=i.token AND "
-                             "t.repo_id=?",
+                             "DELETE t.*, i.* "
+                             "FROM RepoUserToken t LEFT JOIN RepoTokenPeerInfo i "
+                             "ON t.token = i.token "
+                             "WHERE t.repo_id = ?",
                              1, "string", repo_id);
 
     seaf_db_statement_query (mgr->seaf->db,
@@ -759,21 +763,21 @@ get_repo_from_db (SeafRepoManager *mgr, const char *id, gboolean *db_err)
     if (seaf_db_type(mgr->seaf->db) != SEAF_DB_TYPE_PGSQL)
         sql = "SELECT r.repo_id, s.size, b.commit_id, "
             "v.repo_id, v.origin_repo, v.path, v.base_commit, fc.file_count, i.status, i.type FROM "
-            "Repo r LEFT JOIN Branch b ON r.repo_id = b.repo_id "
+            "Repo r LEFT JOIN Branch b ON r.repo_id = b.repo_id AND b.name = 'master' "
             "LEFT JOIN RepoSize s ON r.repo_id = s.repo_id "
             "LEFT JOIN VirtualRepo v ON r.repo_id = v.repo_id "
             "LEFT JOIN RepoFileCount fc ON r.repo_id = fc.repo_id "
             "LEFT JOIN RepoInfo i on r.repo_id = i.repo_id "
-            "WHERE r.repo_id = ? AND b.name = 'master'";
+            "WHERE r.repo_id = ?";
     else
         sql = "SELECT r.repo_id, s.\"size\", b.commit_id, "
             "v.repo_id, v.origin_repo, v.path, v.base_commit, fc.file_count, i.status FROM "
-            "Repo r LEFT JOIN Branch b ON r.repo_id = b.repo_id "
+            "Repo r LEFT JOIN Branch b ON r.repo_id = b.repo_id  AND b.name = 'master' "
             "LEFT JOIN RepoSize s ON r.repo_id = s.repo_id "
             "LEFT JOIN VirtualRepo v ON r.repo_id = v.repo_id "
             "LEFT JOIN RepoFileCount fc ON r.repo_id = fc.repo_id "
             "LEFT JOIN RepoInfo i on r.repo_id = i.repo_id "
-            "WHERE r.repo_id = ? AND b.name = 'master'";
+            "WHERE r.repo_id = ?";
 
     int ret = seaf_db_statement_foreach_row (mgr->seaf->db, sql,
                                              create_repo_fill_size, &repo,
@@ -1604,9 +1608,10 @@ seaf_repo_manager_delete_token (SeafRepoManager *mgr,
     }
 
     if (seaf_db_statement_query (mgr->seaf->db,
-                                 "DELETE t.*, i.* FROM RepoUserToken t, "
-                                 "RepoTokenPeerInfo i WHERE t.token=i.token AND "
-                                 "t.token=?",
+                                 "DELETE t.*, i.* "
+                                 "FROM RepoUserToken t LEFT JOIN RepoTokenPeerInfo i "
+                                 "ON t.token = i.token "
+                                 "WHERE t.token = ?",
                                  1, "string", token) < 0) {
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "DB error");
         return -1;
@@ -2540,7 +2545,7 @@ seaf_repo_manager_search_repos_by_name (SeafRepoManager *mgr, const char *name)
             "LEFT JOIN RepoFileCount fc ON i.repo_id = fc.repo_id "
             "LEFT JOIN Repo r ON i.repo_id = r.repo_id "
             "LEFT JOIN VirtualRepo v ON i.repo_id = v.repo_id "
-            "WHERE i.name COLLATE UTF8_GENERAL_CI LIKE ? AND "
+            "WHERE CONVERT(i.name USING utf8mb4) COLLATE UTF8MB4_GENERAL_CI LIKE ? AND "
             "r.repo_id IS NOT NULL AND "
             "v.repo_id IS NULL "
             "ORDER BY i.update_time DESC, i.repo_id";
@@ -2971,6 +2976,12 @@ seaf_repo_manager_restore_repo_from_trash (SeafRepoManager *mgr,
     }
 
     SeafDBTrans *trans = seaf_db_begin_transaction (mgr->seaf->db);
+    if (!trans) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
+                     "DB error: Failed to begin transaction.");
+        ret = -1;
+        goto out;
+    }
 
     exists = seaf_db_trans_check_for_existence (trans,
                                                 "SELECT 1 FROM Repo WHERE repo_id=?",
@@ -2979,7 +2990,7 @@ seaf_repo_manager_restore_repo_from_trash (SeafRepoManager *mgr,
     if (!exists) {
         ret = seaf_db_trans_query (trans,
                                    "INSERT INTO Repo(repo_id) VALUES (?)",
-                                   1, "string", repo_id) < 0;
+                                   1, "string", repo_id);
         if (ret < 0) {
             g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
                          "DB error: Insert Repo.");
@@ -3974,7 +3985,7 @@ seaf_repo_manager_create_new_repo (SeafRepoManager *mgr,
                                    GError **error)
 {
     char *repo_id = NULL;
-    char salt[65], magic[65], pwd_hash[65], random_key[97];
+    char salt[65], magic[65], pwd_hash[65] = {0}, random_key[97];
     const char *algo = pwd_hash_algo;
     const char *params = pwd_hash_params;
 
@@ -3985,7 +3996,11 @@ seaf_repo_manager_create_new_repo (SeafRepoManager *mgr,
             goto bad;
         }
         if (algo != NULL) {
-            seafile_generate_pwd_hash (enc_version, repo_id, passwd, salt, algo, params, pwd_hash);
+            if (seafile_generate_pwd_hash (enc_version, repo_id, passwd, salt, algo, params, pwd_hash) < 0) {
+                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                             "Failed to generate password hash");
+                goto bad;
+            }
         } else {
             seafile_generate_magic (enc_version, repo_id, passwd, salt, magic);
         }
@@ -5092,8 +5107,19 @@ int
 seaf_repo_manager_get_repo_status(SeafRepoManager *mgr,
                                   const char *repo_id)
 {
-    char *sql = "SELECT status FROM RepoInfo WHERE repo_id=?";
+    // First, check origin repo's status
+    char *sql = "SELECT i.status FROM VirtualRepo v LEFT JOIN RepoInfo i "
+          "ON i.repo_id=v.origin_repo WHERE v.repo_id=? "
+          "AND i.repo_id IS NOT NULL";
+    int status = seaf_db_statement_get_int (mgr->seaf->db, sql,
+                                        1, "string", repo_id);
+    if (status >= 0) {
+        return status;
+    }
 
-    return seaf_db_statement_get_int (mgr->seaf->db, sql,
-                                      1, "string", repo_id);
+    // Then check repo's own status
+    sql = "SELECT status FROM RepoInfo WHERE repo_id=?";
+    status = seaf_db_statement_get_int (mgr->seaf->db, sql,
+                                            1, "string", repo_id);
+    return status;
 }

@@ -448,11 +448,14 @@ obj_backend_fs_copy (ObjBackend *bend,
 }
 
 static int
-obj_backend_fs_remove_store (ObjBackend *bend, const char *store_id)
+obj_backend_fs_remove_store (ObjBackend *bend,
+                             const char *store_id,
+                             SeafObjProgressFunc progress_cb,
+                             void *user_data)
 {
     FsPriv *priv = bend->priv;
     char *obj_dir = g_build_filename (priv->obj_dir, store_id, NULL);
-    int ret = seaf_remove_store_dir (obj_dir);
+    int ret = seaf_remove_store_dir (obj_dir, store_id, progress_cb, user_data);
     g_free (obj_dir);
     return ret;
 }

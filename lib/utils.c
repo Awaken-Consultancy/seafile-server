@@ -2442,6 +2442,89 @@ out:
     }
 }
 
+struct ZlibStream {
+    z_stream strm;
+};
+
+ZlibStream *
+seaf_zlib_stream_new (void)
+{
+    ZlibStream *stream = g_new0 (ZlibStream, 1);
+    if (!stream)
+        return NULL;
+
+    stream->strm.zalloc = Z_NULL;
+    stream->strm.zfree = Z_NULL;
+    stream->strm.opaque = Z_NULL;
+    stream->strm.avail_in = 0;
+    stream->strm.next_in = Z_NULL;
+
+    if (inflateInit (&stream->strm) != Z_OK) {
+        g_warning ("inflateInit failed.\n");
+        g_free (stream);
+        return NULL;
+    }
+
+    return stream;
+}
+
+void
+seaf_zlib_stream_free (ZlibStream *stream)
+{
+    if (!stream)
+        return;
+
+    (void)inflateEnd (&stream->strm);
+    g_free (stream);
+}
+
+// Limit the uncompressed size of an FS object.
+#define FS_CONTENT_LIMIT (128*1024*1024)
+
+int
+seaf_zlib_stream_verify (ZlibStream *stream,
+                         const guint8 *input,
+                         guint32 inlen,
+                         const char *obj_id)
+{
+    unsigned char out[ZLIB_BUF_SIZE];
+    SHA_CTX sha_ctx;
+    unsigned char sha1[20];
+    char actual_id[41];
+    int ret;
+
+    if (inflateReset (&stream->strm) != Z_OK)
+        return -1;
+
+    stream->strm.avail_in = inlen;
+    stream->strm.next_in = (Bytef *)input;
+
+    SHA1_Init (&sha_ctx);
+
+    do {
+        stream->strm.avail_out = ZLIB_BUF_SIZE;
+        stream->strm.next_out = out;
+        ret = inflate (&stream->strm, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            return -1;
+        }
+        if (stream->strm.total_out > FS_CONTENT_LIMIT) {
+            return -1;
+        }
+        unsigned have = ZLIB_BUF_SIZE - stream->strm.avail_out;
+        if (have > 0) {
+            SHA1_Update (&sha_ctx, out, have);
+        }
+    } while (ret != Z_STREAM_END);
+
+    SHA1_Final (sha1, &sha_ctx);
+    rawdata_to_hex (sha1, actual_id, 20);
+    if (strcmp (actual_id, obj_id) != 0)
+        return -1;
+
+    return 0;
+}
+
 char*
 format_dir_path (const char *path)
 {
@@ -2549,9 +2632,12 @@ list_dir_names (const char *path, int *error)
 }
 
 int
-seaf_remove_store_dir (const char *store_dir)
+seaf_remove_store_dir (const char *store_dir, const char *store_id,
+                       void (*progress_cb) (const char *, guint64, void *),
+                       void *user_data)
 {
     int ret = 0;
+    guint64 removed = 0;
     GPtrArray *top = list_dir_names (store_dir, &ret);
     if (!top)
         return ret;
@@ -2564,6 +2650,8 @@ seaf_remove_store_dir (const char *store_dir)
             if (g_unlink (file) < 0 && errno != ENOENT) {
                 g_warning ("Failed to remove %s: %s.\n", file, strerror (errno));
                 ret = -1;
+            } else if (progress_cb) {
+                progress_cb (store_id, ++removed, user_data);
             }
             g_free (file);
         }

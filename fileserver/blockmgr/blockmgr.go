@@ -2,9 +2,17 @@
 package blockmgr
 
 import (
-	"github.com/haiwen/seafile-server/fileserver/objstore"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
 	"io"
+
+	"github.com/haiwen/seafile-server/fileserver/objstore"
 )
+
+var ErrIDMismatch = errors.New("block id doesn't match content")
 
 var store *objstore.ObjectStore
 
@@ -47,4 +55,45 @@ func Stat(repoID string, blockID string) (int64, error) {
 // ReadRange streams part of a block without buffering the entire block.
 func ReadRange(repoID, blockID string, w io.Writer, offset, length int64) error {
 	return store.ReadRange(repoID, blockID, w, offset, length)
+}
+
+type BlockReader struct {
+	r       io.Reader
+	blockID string
+	hasher  hash.Hash
+	done    bool
+	err     error
+}
+
+// NewBlockReader creates a reader that verifies the content read from r matches blockID.
+func NewBlockReader(r io.Reader, blockID string) *BlockReader {
+	return &BlockReader{
+		r:       r,
+		blockID: blockID,
+		hasher:  sha1.New(),
+	}
+}
+
+func (r *BlockReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.hasher.Write(p[:n])
+	}
+	if err == io.EOF {
+		r.done = true
+		var sumBuf [sha1.Size]byte
+		var hexBuf [40]byte
+		hex.Encode(hexBuf[:], r.hasher.Sum(sumBuf[:0]))
+		if string(hexBuf[:]) != r.blockID {
+			r.err = fmt.Errorf("%w: expected %s, got %s", ErrIDMismatch, r.blockID, string(hexBuf[:]))
+			return 0, r.err
+		}
+		r.err = io.EOF
+		return n, io.EOF
+	}
+	return n, err
 }

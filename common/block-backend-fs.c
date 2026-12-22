@@ -364,11 +364,14 @@ block_backend_fs_copy (BlockBackend *bend,
 }
 
 static int
-block_backend_fs_remove_store (BlockBackend *bend, const char *store_id)
+block_backend_fs_remove_store (BlockBackend *bend,
+                               const char *store_id,
+                               SeafBlockProgressFunc progress_cb,
+                               void *user_data)
 {
     FsPriv *priv = bend->be_priv;
     char *block_dir = g_build_filename (priv->block_dir, store_id, NULL);
-    int ret = seaf_remove_store_dir (block_dir);
+    int ret = seaf_remove_store_dir (block_dir, store_id, progress_cb, user_data);
     g_free (block_dir);
     return ret;
 }

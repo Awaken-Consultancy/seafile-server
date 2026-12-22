@@ -135,6 +135,7 @@ static struct file_type_map ftmap[] = {
     { "ogv", "video/ogg" },
     { "mov", "video/mp4" },
     { "webm", "video/webm" },
+    { "mkv", "video/x-matroska" },
     { "jpg", "image/jpeg" },
     { "JPG", "image/jpeg" },
     { "jpeg", "image/jpeg" },
@@ -551,6 +552,40 @@ test_firefox (evhtp_request_t *req)
     }
 }
 
+// sanitize_header_filename uses download plus an ASCII extension for non-ASCII names.
+// It replaces bytes disallowed in RFC 9110 quoted-string qdtext with '_'.
+// Refer to https://www.rfc-editor.org/info/rfc9110/#name-quoted-strings.
+static char *
+sanitize_header_filename (const char *filename)
+{
+    char *sanitized = NULL;
+    size_t len;
+    size_t i;
+
+    if (!filename)
+        return g_strdup ("");
+
+    if (!g_str_is_ascii (filename)) {
+        const char *ext = strrchr (filename, '.');
+        if (!ext || !g_str_is_ascii (ext))
+            ext = "";
+        sanitized = g_strconcat ("download", ext, NULL);
+    } else {
+        sanitized = g_strdup (filename);
+    }
+
+    len = strlen (sanitized);
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)sanitized[i];
+        if ((c < 0x20 && c != '\t') || c == 0x7f || c == '"' || c == '\\') {
+            sanitized[i] = '_';
+        }
+    }
+    sanitized[len] = '\0';
+
+    return sanitized;
+}
+
 static int
 do_file(evhtp_request_t *req, SeafRepo *repo, const char *file_id,
         const char *filename, const char *operation,
@@ -619,16 +654,18 @@ do_file(evhtp_request_t *req, SeafRepo *repo, const char *file_id,
                               evhtp_header_new("Content-Length", file_size, 1, 1));
 
     char *esc_filename = g_uri_escape_string(filename, NULL, FALSE);
+    char *safe_name = sanitize_header_filename (filename);
     if (strcmp(operation, "download") == 0 ||
         strcmp(operation, "download-link") == 0) {
         /* Safari doesn't support 'utf8', 'utf-8' is compatible with most of browsers. */
         snprintf(cont_filename, SEAF_PATH_MAX,
-                 "attachment;filename*=utf-8''%s;filename=\"%s\"", esc_filename, filename);
+                 "attachment;filename*=utf-8''%s;filename=\"%s\"", esc_filename, safe_name);
     } else {
         snprintf(cont_filename, SEAF_PATH_MAX,
-                 "inline;filename*=utf-8''%s;filename=\"%s\"", esc_filename, filename);
+                 "inline;filename*=utf-8''%s;filename=\"%s\"", esc_filename, safe_name);
     }
     g_free (esc_filename);
+    g_free (safe_name);
     evhtp_headers_add_header(req->headers_out,
                              evhtp_header_new("Content-Disposition", cont_filename,
                                               1, 1));
@@ -788,6 +825,9 @@ write_file_range_cb (struct bufferevent *bev, void *ctx)
     }
 
 next:
+    if (data->blk_idx >= data->file->n_blocks) {
+        goto err;
+    }
     blk_id = data->file->blk_sha1s[data->blk_idx];
 
     if (!data->handle) {
@@ -916,19 +956,21 @@ set_resp_disposition (evhtp_request_t *req, const char *operation,
 {
     char *cont_filename = NULL;
     char *esc_filename = g_uri_escape_string(filename, NULL, FALSE);
+    char *safe_name = sanitize_header_filename (filename);
 
     if (strcmp(operation, "download") == 0) {
         cont_filename = g_strdup_printf("attachment;filename*=utf-8''%s;filename=\"%s\"",
-                                        esc_filename, filename);
+                                        esc_filename, safe_name);
     } else {
         cont_filename = g_strdup_printf("inline;filename*=utf-8''%s;filename=\"%s\"",
-                                        esc_filename, filename);
+                                        esc_filename, safe_name);
     }
 
     evhtp_headers_add_header(req->headers_out,
                              evhtp_header_new("Content-Disposition", cont_filename,
                                               0, 1));
     g_free (esc_filename);
+    g_free (safe_name);
     g_free (cont_filename);
 }
 
@@ -1077,12 +1119,14 @@ start_download_zip_file (evhtp_request_t *req, const char *token,
 
     char *zippath = g_strdup_printf("%s.zip", zipname);
     char *esc_zippath = g_uri_escape_string(zippath, NULL, FALSE);
+    char *safe_name = sanitize_header_filename (zippath);
 
     snprintf(cont_filename, SEAF_PATH_MAX,
-             "attachment;filename*=utf-8''%s;filename=\"%s\"", esc_zippath, zippath);
+             "attachment;filename*=utf-8''%s;filename=\"%s\"", esc_zippath, safe_name);
 
     g_free (zippath);
     g_free (esc_zippath);
+    g_free (safe_name);
 
     evhtp_headers_add_header(req->headers_out,
             evhtp_header_new("Content-Disposition", cont_filename, 1, 1));
@@ -1250,6 +1294,15 @@ access_zip_cb (evhtp_request_t *req, void *arg)
         goto out;
     }
 
+    if (!zip_download_mgr_is_zip_finished (seaf->zip_download_mgr, token)) {
+        g_object_get (info, "repo_id", &repo_id, NULL);
+        seaf_warning ("Zip task is not finished for %s in repo %.8s, token:[%s].\n",
+                      filename, repo_id, token);
+        error = "Zip task is not finished\n";
+        error_code = EVHTP_RES_BADREQ;
+        goto out;
+    }
+
     zip_file_path = zip_download_mgr_get_zip_file_path (seaf->zip_download_mgr, token);
     if (!zip_file_path) {
         g_object_get (info, "repo_id", &repo_id, NULL);
@@ -1412,6 +1465,11 @@ access_cb(evhtp_request_t *req, void *arg)
 
     // The filename is url-encoded.
     dec_filename = g_uri_unescape_string(filename, NULL);
+    if (!dec_filename) {
+        error = "Invalid filename";
+        error_code = EVHTP_RES_BADREQ;
+        goto on_error;
+    }
 
     webaccess = seaf_web_at_manager_query_access_token (seaf->web_at_mgr, token);
     if (!webaccess) {
@@ -1541,6 +1599,10 @@ access_v2_cb(evhtp_request_t *req, void *arg)
         goto out;
     }
     dec_path = g_uri_unescape_string(path, NULL);
+    if (!dec_path) {
+        error_str = "Invalid path\n";
+        goto out;
+    }
     rpath = format_dir_path (dec_path);
     filename = g_path_get_basename (rpath);
 

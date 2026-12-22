@@ -36,6 +36,7 @@ enum RecvState {
     RECV_HEADERS,
     RECV_CONTENT,
     RECV_ERROR,
+    RECV_BOUNDARY,
 };
 
 enum UploadError {
@@ -64,6 +65,7 @@ typedef struct RecvFSM {
     char *boundary;        /* boundary of multipart form-data. */
     char *input_name;      /* input name of the current form field. */
     char *parent_dir;
+    gboolean ignore_replace;
     evbuf_t *line;          /* buffer for a line */
 
     GHashTable *form_kvs;       /* key/value of form fields */
@@ -224,7 +226,7 @@ send_reply_by_error_code (evhtp_request_t *req, int error_code)
 }
 
 static gboolean
-check_tmp_file_list (GList *tmp_files, int *error_code)
+check_tmp_file_list (GList *tmp_files, int *error_code, gint64 *total_size_out)
 {
     GList *ptr;
     char *tmp_file;
@@ -248,6 +250,9 @@ check_tmp_file_list (GList *tmp_files, int *error_code)
         *error_code = ERROR_SIZE;
         return FALSE;
     }
+
+    if (total_size_out)
+        *total_size_out = total_size;
 
     return TRUE;
 }
@@ -416,14 +421,54 @@ rfc3339_to_timestamp (const char *last_modify)
     return mtime;
 }
 
+static gint64 *
+parse_upload_mtimes (RecvFSM *fsm)
+{
+    guint count = g_list_length (fsm->filenames);
+    gint64 *mtimes = g_new0 (gint64, count);
+    const char *value;
+
+    if (count == 1) {
+        value = g_hash_table_lookup (fsm->form_kvs, "last_modify");
+        if (value)
+            mtimes[0] = rfc3339_to_timestamp (value);
+        return mtimes;
+    }
+
+    value = g_hash_table_lookup (fsm->form_kvs, "last_modify_list");
+    if (!value)
+        return mtimes;
+
+    char **values = g_strsplit (value, ",", -1);
+    if (g_strv_length (values) != count)
+        goto out;
+
+    guint i;
+    for (i = 0; i < count; i++) {
+        char *item = values[i];
+        while (*item == ' ' || *item == '\t')
+            item++;
+
+        char *end = item + strlen (item);
+        while (end > item && (end[-1] == ' ' || end[-1] == '\t'))
+            *--end = '\0';
+
+        // Multipart filenames are prepended, reversing the upload order.
+        mtimes[count-i-1] = rfc3339_to_timestamp (item);
+    }
+
+out:
+    g_strfreev (values);
+    return mtimes;
+}
+
 static void
 upload_api_cb(evhtp_request_t *req, void *arg)
 {
     RecvFSM *fsm = arg;
     char *parent_dir, *replace_str;
     char *relative_path = NULL, *new_parent_dir = NULL;
-    char *last_modify = NULL;
-    gint64 mtime = 0;
+    gint64 *mtimes = NULL;
     GError *error = NULL;
     int error_code = -1;
     char *filenames_json, *tmp_files_json;
@@ -464,12 +509,7 @@ upload_api_cb(evhtp_request_t *req, void *arg)
         return;
     }
 
-    last_modify = g_hash_table_lookup (fsm->form_kvs, "last_modify");
-    if (last_modify) {
-        mtime = rfc3339_to_timestamp (last_modify);
-    }
-
-    replace_str = g_hash_table_lookup (fsm->form_kvs, "replace");
+    replace_str = fsm->ignore_replace ? NULL : g_hash_table_lookup (fsm->form_kvs, "replace");
     if (replace_str) {
         replace = atoi(replace_str);
         if (replace != 0 && replace != 1) {
@@ -535,6 +575,8 @@ upload_api_cb(evhtp_request_t *req, void *arg)
         goto out;
     }
 
+    mtimes = parse_upload_mtimes (fsm);
+
     if (!check_parent_dir (req, fsm->repo_id, parent_dir))
         goto out;
 
@@ -543,17 +585,13 @@ upload_api_cb(evhtp_request_t *req, void *arg)
         goto out;
     }
 
-    if (!check_tmp_file_list (fsm->files, &error_code))
+    gint64 total_size = 0;
+    if (!check_tmp_file_list (fsm->files, &error_code, &total_size))
         goto out;
 
-    gint64 content_len;
-    if (fsm->fsize > 0)
-        content_len = fsm->fsize;
-    else
-        content_len = get_content_length (req);
     if (seaf_quota_manager_check_quota_with_delta (seaf->quota_mgr,
                                                    fsm->repo_id,
-                                                   content_len) != 0) {
+                                                   total_size) != 0) {
         error_code = ERROR_QUOTA;
         goto out;
     }
@@ -576,7 +614,7 @@ upload_api_cb(evhtp_request_t *req, void *arg)
                                              tmp_files_json,
                                              fsm->user,
                                              replace,
-                                             mtime,
+                                             mtimes,
                                              &ret_json,
                                              fsm->need_idx_progress ? &task_id : NULL,
                                              &error);
@@ -620,10 +658,11 @@ upload_api_cb(evhtp_request_t *req, void *arg)
     char *oper = "web-file-upload";
     if (g_strcmp0(fsm->token_type, "upload-link") == 0)
         oper = "link-file-upload";
-    send_statistic_msg(fsm->repo_id, fsm->user, oper, (guint64)content_len);
+    send_statistic_msg(fsm->repo_id, fsm->user, oper, (guint64)total_size);
 
 out:
     g_free(new_parent_dir);
+    g_free (mtimes);
     send_reply_by_error_code (req, error_code);
 
     return;
@@ -645,8 +684,16 @@ upload_raw_blks_api_cb(evhtp_request_t *req, void *arg)
     if (!fsm || fsm->state == RECV_ERROR)
         return;
 
-    if (!check_tmp_file_list (fsm->files, &error_code))
+    gint64 total_size = 0;
+    if (!check_tmp_file_list (fsm->files, &error_code, &total_size))
         goto out;
+
+    if (seaf_quota_manager_check_quota_with_delta (seaf->quota_mgr,
+                                                   fsm->repo_id,
+                                                   total_size) != 0) {
+        error_code = ERROR_QUOTA;
+        goto out;
+    }
 
     blockids_json = file_list_to_json (fsm->filenames);
     tmp_files_json = file_list_to_json (fsm->files);
@@ -669,8 +716,7 @@ upload_raw_blks_api_cb(evhtp_request_t *req, void *arg)
         }
         goto out;
     }
-    guint64 content_len = (guint64)get_content_length(req);
-    send_statistic_msg(fsm->repo_id, fsm->user, "web-file-upload", content_len);
+    send_statistic_msg(fsm->repo_id, fsm->user, "web-file-upload", (guint64)total_size);
 
     evbuffer_add (req->buffer_out, "\"OK\"", 4);
     send_success_reply (req);
@@ -702,7 +748,7 @@ upload_blks_api_cb(evhtp_request_t *req, void *arg)
     if (!fsm || fsm->state == RECV_ERROR)
         return;
 
-    replace_str = g_hash_table_lookup (fsm->form_kvs, "replace");
+    replace_str = fsm->ignore_replace ? NULL : g_hash_table_lookup (fsm->form_kvs, "replace");
     if (replace_str) {
         replace = atoi(replace_str);
         if (replace != 0 && replace != 1) {
@@ -1113,8 +1159,7 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
 {
     RecvFSM *fsm = arg;
     char *parent_dir = NULL, *relative_path = NULL, *new_parent_dir = NULL;
-    char *last_modify = NULL;
-    gint64 mtime = 0;
+    gint64 *mtimes = NULL;
     GError *error = NULL;
     int error_code = -1;
     char *filenames_json, *tmp_files_json;
@@ -1153,11 +1198,6 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
         seaf_debug ("[upload] No parent dir given.\n");
         send_error_reply (req, EVHTP_RES_BADREQ, "Invalid parent dir.");
         return;
-    }
-
-    last_modify = g_hash_table_lookup (fsm->form_kvs, "last_modify");
-    if (last_modify) {
-        mtime = rfc3339_to_timestamp (last_modify);
     }
 
     if (!fsm->filenames) {
@@ -1217,6 +1257,8 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
         goto out;
     }
 
+    mtimes = parse_upload_mtimes (fsm);
+
     if (!check_parent_dir (req, fsm->repo_id, parent_dir))
         goto out;
 
@@ -1225,18 +1267,13 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
         goto out;
     }
 
-    if (!check_tmp_file_list (fsm->files, &error_code))
+    gint64 total_size = 0;
+    if (!check_tmp_file_list (fsm->files, &error_code, &total_size))
         goto out;
-
-    gint64 content_len;
-    if (fsm->fsize > 0)
-        content_len = fsm->fsize;
-    else
-        content_len = get_content_length (req);
 
     if (seaf_quota_manager_check_quota_with_delta (seaf->quota_mgr,
                                                    fsm->repo_id,
-                                                   content_len) != 0) {
+                                                   total_size) != 0) {
         error_code = ERROR_QUOTA;
         goto out;
     }
@@ -1259,7 +1296,7 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
                                              tmp_files_json,
                                              fsm->user,
                                              0,
-                                             mtime,
+                                             mtimes,
                                              &ret_json,
                                              fsm->need_idx_progress ? &task_id : NULL,
                                              &error);
@@ -1295,10 +1332,11 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
     char *oper = "web-file-upload";
     if (g_strcmp0(fsm->token_type, "upload-link") == 0)
         oper = "link-file-upload";
-    send_statistic_msg(fsm->repo_id, fsm->user, oper, (guint64)content_len);
+    send_statistic_msg(fsm->repo_id, fsm->user, oper, (guint64)total_size);
 
 out:
     g_free (new_parent_dir);
+    g_free (mtimes);
     send_reply_by_error_code (req, error_code);
 
     return;
@@ -1404,19 +1442,15 @@ update_api_cb(evhtp_request_t *req, void *arg)
     if (!check_parent_dir (req, fsm->repo_id, parent_dir))
         goto out;
 
-    if (!check_tmp_file_list (fsm->files, &error_code))
+    gint64 total_size = 0;
+    if (!check_tmp_file_list (fsm->files, &error_code, &total_size))
         goto out;
 
     head_id = evhtp_kv_find (req->uri->query, "head");
 
-    gint64 content_len;
-    if (fsm->fsize > 0)
-        content_len = fsm->fsize;
-    else
-        content_len = get_content_length (req);
     if (seaf_quota_manager_check_quota_with_delta (seaf->quota_mgr,
                                                    fsm->repo_id,
-                                                   content_len) != 0) {
+                                                   total_size) != 0) {
         error_code = ERROR_QUOTA;
         goto out;
     }
@@ -1786,7 +1820,8 @@ update_ajax_cb(evhtp_request_t *req, void *arg)
     if (!check_parent_dir (req, fsm->repo_id, parent_dir))
         goto out;
 
-    if (!check_tmp_file_list (fsm->files, &error_code))
+    gint64 total_size = 0;
+    if (!check_tmp_file_list (fsm->files, &error_code, &total_size))
         goto out;
 
     SeafStat st;
@@ -1800,10 +1835,9 @@ update_ajax_cb(evhtp_request_t *req, void *arg)
 
     head_id = evhtp_kv_find (req->uri->query, "head");
 
-    gint64 content_len = get_content_length (req);
     if (seaf_quota_manager_check_quota_with_delta (seaf->quota_mgr,
                                                    fsm->repo_id,
-                                                   content_len) != 0) {
+                                                   total_size) != 0) {
         error_code = ERROR_QUOTA;
         goto out;
     }
@@ -1832,7 +1866,7 @@ update_ajax_cb(evhtp_request_t *req, void *arg)
         }
         goto out;
     }
-    send_statistic_msg(fsm->repo_id, fsm->user, "web-file-upload", (guint64)content_len);
+    send_statistic_msg(fsm->repo_id, fsm->user, "web-file-upload", (guint64)total_size);
 
     char *json_ret = format_update_json_ret (filename, new_file_id, size);
 
@@ -2165,15 +2199,16 @@ recv_file_data (RecvFSM *fsm, gboolean *no_line)
         /* If we haven't read an entire line, but the line
          * buffer gets too long, flush the content to file,
          * or we reach the last boundary line (without CRLF at the end).
-         * Since the last boundary line starts with "--" and ends with "--"
-         * we have to add 4 bytes to the boundary size.
+         * Consume only "--boundary", leaving the suffix and CRLF
+         * for RECV_BOUNDARY.
          */
-        if (size >= strlen(fsm->boundary) + 4) {
+        size_t boundary_len = strlen (fsm->boundary);
+        if (size >= boundary_len + 2) {
             char *buf = g_new0 (char, size + 1);
-            evbuffer_remove (fsm->line, buf, size);
-            // strstr need a '\0'
+            evbuffer_copyout (fsm->line, buf, size); // strstr need a '\0'
             if (strstr(buf, fsm->boundary) != NULL) {
                 seaf_debug ("[upload] file data ends.\n");
+                evbuffer_drain (fsm->line, boundary_len + 2);
                 evhtp_res res = add_uploaded_file (fsm);
                 if (res != EVHTP_RES_OK) {
                     g_free(buf);
@@ -2181,17 +2216,25 @@ recv_file_data (RecvFSM *fsm, gboolean *no_line)
                 }
                 g_free (fsm->input_name);
                 fsm->input_name = NULL;
-                fsm->state = RECV_HEADERS;
+                fsm->state = RECV_BOUNDARY;
             } else {
-                seaf_debug ("[upload] recv file data %d bytes.\n", size);
+                size_t n_write = size;
+                // If the last byte is \r, it might be the start of CRLF before boundary.
+                // Retain it in the line buffer until next read.
+                if (buf[size - 1] == '\r') {
+                    n_write = size - 1;
+                }
+                evbuffer_drain (fsm->line, n_write);
+                seaf_debug ("[upload] recv file data %d bytes.\n", (int)n_write);
                 if (fsm->recved_crlf) {
                     if (writen (fsm->fd, "\r\n", 2) < 0) {
                         seaf_warning ("[upload] Failed to write temp file: %s.\n",
                                    strerror(errno));
+                        g_free (buf);
                         return EVHTP_RES_SERVERR;
                     }
                 }
-                if (writen (fsm->fd, buf, size) < 0) {
+                if (writen (fsm->fd, buf, n_write) < 0) {
                     seaf_warning ("[upload] Failed to write temp file: %s.\n",
                                strerror(errno));
                     g_free (buf);
@@ -2311,6 +2354,13 @@ upload_read_cb (evhtp_request_t *req, evbuf_t *buf, void *arg)
                         goto out;
                     }
                     if (g_strcmp0 (fsm->input_name, "file") == 0) {
+                        // Resumable uploads must not span multiple files.
+                        if (fsm->rstart >= 0 && g_list_length (fsm->filenames) > 0) {
+                            seaf_warning("[upload] More files in one request.\n");
+                            res = EVHTP_RES_BADREQ;
+                            goto out;
+                        }
+
                         if (open_temp_file (fsm) < 0) {
                             seaf_warning ("[upload] Failed open temp file, errno:[%d]\n", errno);
                             res = EVHTP_RES_SERVERR;
@@ -2339,6 +2389,29 @@ upload_read_cb (evhtp_request_t *req, evbuf_t *buf, void *arg)
             if (res != EVHTP_RES_OK)
                 goto out;
 
+            break;
+        case RECV_BOUNDARY:
+            line = evbuffer_readln (fsm->line, &len, EVBUFFER_EOL_CRLF_STRICT);
+            if (line != NULL) {
+                // Allow closing dashes and SP/HTAB padding before CRLF.
+                if (strspn (line, " \t-") != len) {
+                    seaf_debug ("[upload] Invalid suffix after boundary.\n");
+                    free (line);
+                    res = EVHTP_RES_BADREQ;
+                    goto out;
+                }
+                free (line);
+                fsm->state = RECV_HEADERS;
+            } else {
+                if (evbuffer_get_length (fsm->line) > MAX_CONTENT_LINE) {
+                    seaf_debug ("[upload] Boundary padding exceeds %d bytes without CRLF.\n",
+                                MAX_CONTENT_LINE);
+                    res = EVHTP_RES_BADREQ;
+                    goto out;
+                }
+                // A final boundary may omit CRLF; The file is already added.
+                no_line = TRUE;
+            }
             break;
         }
     }
@@ -2429,6 +2502,7 @@ check_access_token (const char *token,
                     char **parent_dir,
                     char **user,
                     char **token_type,
+                    gboolean *ignore_replace,
                     char **err_msg)
 {
     SeafileWebAccess *webaccess;
@@ -2436,7 +2510,7 @@ check_access_token (const char *token,
     const char *_repo_id;
     const char *_obj_id;
     const char *_parent_dir;
-    json_t *parent_dir_json;
+    json_t *obj_json;
 
     webaccess = (SeafileWebAccess *)
         seaf_web_at_manager_query_access_token (seaf->web_at_mgr, token);
@@ -2473,14 +2547,15 @@ check_access_token (const char *token,
     *user = g_strdup (seafile_web_access_get_username (webaccess));
 
     _obj_id  = seafile_web_access_get_obj_id (webaccess);
-    parent_dir_json = json_loadb (_obj_id, strlen (_obj_id), 0, NULL);
-    if (parent_dir_json) {
-        _parent_dir = json_object_get_string_member (parent_dir_json, "parent_dir");
+    obj_json = json_loadb (_obj_id, strlen (_obj_id), 0, NULL);
+    if (obj_json) {
+        _parent_dir = json_object_get_string_member (obj_json, "parent_dir");
         
         if (_parent_dir){
             *parent_dir = g_strdup(_parent_dir);
         }
-        json_decref (parent_dir_json);
+        *ignore_replace = json_is_true (json_object_get (obj_json, "ignore_replace"));
+        json_decref (obj_json);
     }
 
     g_object_unref (webaccess);
@@ -2574,6 +2649,7 @@ upload_headers_cb (evhtp_request_t *req, evhtp_headers_t *hdr, void *arg)
     char *progress_id = NULL;
     char *err_msg = NULL;
     char *token_type = NULL;
+    gboolean ignore_replace = FALSE;
     RecvFSM *fsm = NULL;
     Progress *progress = NULL;
     int error_code = EVHTP_RES_BADREQ;
@@ -2598,7 +2674,8 @@ upload_headers_cb (evhtp_request_t *req, evhtp_headers_t *hdr, void *arg)
     }
     char *url_op = parts[0];
 
-    if (check_access_token (token, url_op, &repo_id, &parent_dir, &user, &token_type, &err_msg) < 0) {
+    if (check_access_token (token, url_op, &repo_id, &parent_dir, &user,
+                            &token_type, &ignore_replace, &err_msg) < 0) {
         error_code = EVHTP_RES_FORBIDDEN;
         goto err;
     }
@@ -2614,6 +2691,9 @@ upload_headers_cb (evhtp_request_t *req, evhtp_headers_t *hdr, void *arg)
 
     if (method == htp_method_POST || method == htp_method_PUT) {
         gint64 content_len = get_content_length (req);
+        if (content_len < 0) {
+            content_len = 0;
+        }
         if (fsize > 0) {
             content_len = fsize;
         }
@@ -2659,6 +2739,7 @@ upload_headers_cb (evhtp_request_t *req, evhtp_headers_t *hdr, void *arg)
     fsm->boundary = boundary;
     fsm->repo_id = repo_id;
     fsm->parent_dir = parent_dir;
+    fsm->ignore_replace = ignore_replace;
     fsm->user = user;
     fsm->token_type = token_type;
     fsm->rstart = rstart;

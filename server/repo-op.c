@@ -53,7 +53,7 @@ post_files_and_gen_commit (GList *filenames,
                           const char *canon_path,
                           GList *id_list,
                           GList *size_list,
-                          gint64 mtime,
+                          const gint64 *mtimes,
                           char *last_gc_id,
                           GError **error);
 
@@ -725,10 +725,12 @@ retry:
         usleep (g_random_int_range(0, 30) * 100 * 1000);
 
         g_free (root_id);
+        root_id = NULL;
         g_clear_error (error);
 
         seaf_repo_unref (repo);
         seaf_commit_unref(head_commit);
+        head_commit = NULL;
 
         GET_REPO_OR_FAIL(repo, repo_id);
         GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -904,17 +906,18 @@ do_post_multi_files (SeafRepo *repo,
                      GList *size_list,
                      const char *user,
                      int replace_existed,
-                     gint64 mtime,
+                     const gint64 *mtimes,
                      GList **name_list)
 {
     SeafDirent *dent;
     GList *dents = NULL;
     GList *ptr1, *ptr2, *ptr3;
     char *ret;
+    int i = 0;
 
     for (ptr1 = filenames, ptr2 = id_list, ptr3 = size_list;
          ptr1 && ptr2 && ptr3;
-         ptr1 = ptr1->next, ptr2 = ptr2->next, ptr3 = ptr3->next) {
+         ptr1 = ptr1->next, ptr2 = ptr2->next, ptr3 = ptr3->next, ++i) {
 
         char *name = ptr1->data;
         char *id = ptr2->data;
@@ -926,8 +929,8 @@ do_post_multi_files (SeafRepo *repo,
         dent->id[40] = '\0';
         dent->size = *size;
         dent->mode = STD_FILE_MODE;
-        if (mtime > 0) {
-            dent->mtime = mtime;
+        if (mtimes && mtimes[i] > 0) {
+            dent->mtime = mtimes[i];
         } else {
             dent->mtime = (gint64)time(NULL);
         }
@@ -1074,7 +1077,7 @@ seaf_repo_manager_post_multi_files (SeafRepoManager *mgr,
                                     const char *paths_json,
                                     const char *user,
                                     int replace_existed,
-                                    gint64 mtime,
+                                    const gint64 *mtimes,
                                     char **ret_json,
                                     char **task_id,
                                     GError **error)
@@ -1177,7 +1180,7 @@ seaf_repo_manager_post_multi_files (SeafRepoManager *mgr,
                                          canon_path,
                                          id_list,
                                          size_list,
-                                         mtime,
+                                         mtimes,
                                          gc_id,
                                          error);
     } else {
@@ -1190,6 +1193,7 @@ seaf_repo_manager_post_multi_files (SeafRepoManager *mgr,
                                             ret_json == NULL ? FALSE : TRUE,
                                             canon_path,
                                             crypt,
+                                            mtimes,
                                             task_id);
     }
 
@@ -1218,7 +1222,7 @@ post_files_and_gen_commit (GList *filenames,
                            const char *canon_path,
                            GList *id_list,
                            GList *size_list,
-                           gint64 mtime,
+                           const gint64 *mtimes,
                            char *last_gc_id,
                            GError **error)
 {
@@ -1242,7 +1246,7 @@ retry:
     /* Add the files to parent dir and commit. */
     root_id = do_post_multi_files (repo, head_commit->root_id, canon_path,
                                    filenames, id_list, size_list, user,
-                                   replace_existed, mtime, &name_list);
+                                   replace_existed, mtimes, &name_list);
     if (!root_id) {
         seaf_warning ("[post multi-file] Failed to post files to %s in repo %s.\n",
                       canon_path, repo->id);
@@ -1272,10 +1276,14 @@ retry:
         usleep (g_random_int_range(0, 30) * 100 * 1000);
 
         g_free (root_id);
+        root_id = NULL;
+        string_list_free (name_list);
+        name_list = NULL;
         g_clear_error (error);
 
         seaf_repo_unref (repo);
         seaf_commit_unref(head_commit);
+        head_commit = NULL;
 
         GET_REPO_OR_FAIL(repo, repo_id);
         GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -1530,6 +1538,13 @@ seaf_repo_manager_commit_file_blocks (SeafRepoManager *mgr,
     char *gc_id = NULL;
     int ret = 0;
 
+    if (file_size < 0) {
+        seaf_warning ("[post-blks] Invalid file size %"G_GINT64_FORMAT".\n", file_size);
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Invalid file size");
+        return -1;
+    }
+
     blockids = json_to_file_list (blockids_json);
 
     GET_REPO_OR_FAIL(repo, repo_id);
@@ -1779,6 +1794,7 @@ seaf_repo_manager_del_file (SeafRepoManager *mgr,
     int mode = 0;
     int ret = 0;
     int deleted_num = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -1795,6 +1811,8 @@ seaf_repo_manager_del_file (SeafRepoManager *mgr,
         ret = -1;
         goto out;
     }
+
+    gc_id = seaf_repo_get_current_gc_id (repo);
 
     root_id = do_del_file (repo,
                            head_commit->root_id, canon_path, file_name, &mode,
@@ -1822,7 +1840,7 @@ seaf_repo_manager_del_file (SeafRepoManager *mgr,
     }
 
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -1839,6 +1857,7 @@ out:
     g_free (root_id);
     g_free (canon_path);
     g_free (desc_file);
+    g_free (gc_id);
 
     if (ret == 0) {
         update_repo_size (repo_id);
@@ -1899,6 +1918,7 @@ seaf_repo_manager_batch_del_files (SeafRepoManager *mgr,
     int mode = 0;
     int ret = 0;
     int deleted_num = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -1927,6 +1947,8 @@ seaf_repo_manager_batch_del_files (SeafRepoManager *mgr,
         goto out;
     }
 
+    gc_id = seaf_repo_get_current_gc_id (repo);
+
     root_id = commit_tree_from_changeset (changeset);
     if (!root_id) {
         seaf_warning ("Failed to commit changeset for repo %s.\n", repo_id);
@@ -1947,7 +1969,7 @@ seaf_repo_manager_batch_del_files (SeafRepoManager *mgr,
     }
 
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -1964,6 +1986,7 @@ out:
         seaf_dir_free (dir);
     g_free (root_id);
     g_free (desc_file);
+    g_free (gc_id);
 
     if (ret == 0) {
         update_repo_size (repo_id);
@@ -2420,17 +2443,16 @@ copy_recursive (SeafRepo *src_repo, SeafRepo *dst_repo,
 }
 
 static GHashTable *
-get_sub_dirents_hash_map(SeafRepo *repo, const char *parent_dir)
+get_sub_dirents_hash_map(SeafRepo *repo, const char *parent_dir, GError **error)
 {
-    GError *error;
     GList *p;
     SeafDir *dir = seaf_fs_manager_get_seafdir_by_path (seaf->fs_mgr, repo->store_id,
-                                               repo->version, repo->root_id, parent_dir, &error);
+                                               repo->version, repo->root_id, parent_dir, error);
     if (!dir) {
-        if (error) {
+        if (error && *error &&
+            g_error_matches (*error, SEAFILE_DOMAIN, SEAF_ERR_PATH_NO_EXIST)) {
             seaf_warning ("Failed to get dir %s repo %.8s: %s.\n",
-                          parent_dir, repo->store_id, error->message);
-            g_clear_error(&error);
+                          parent_dir, repo->store_id, (*error)->message);
         } else {
             seaf_warning ("dir %s doesn't exist in repo %.8s.\n",
                           parent_dir, repo->store_id);
@@ -2563,8 +2585,11 @@ cross_repo_copy (const char *src_repo_id,
     src_dents = g_new0 (SeafDirent *, file_num);
     dst_dents = g_new0 (SeafDirent *, file_num);
 
-    dirent_hash = get_sub_dirents_hash_map (src_repo, src_path);
+    GError *error = NULL;
+    dirent_hash = get_sub_dirents_hash_map (src_repo, src_path, &error);
     if (!dirent_hash) {
+        if (error)
+            g_clear_error (&error);
         err_str = COPY_ERR_INTERNAL;
         ret = -1;
         goto out;
@@ -2659,9 +2684,6 @@ cross_repo_copy (const char *src_repo_id,
         goto out;
     }
 
-    if (task)
-        task->successful = TRUE;
-
     seaf_repo_manager_merge_virtual_repo (seaf->repo_mgr, dst_repo_id, NULL);
 
 out:
@@ -2674,9 +2696,11 @@ out:
     if (dirent_hash)
          g_hash_table_unref(dirent_hash);
     g_free(src_dents);
-    for (i = 0; i < file_num; i++)
-        seaf_dirent_free (dst_dents[i]);
-    g_free (dst_dents);
+    if (dst_dents) {
+        for (i = 0; i < file_num; i++)
+            seaf_dirent_free (dst_dents[i]);
+        g_free (dst_dents);
+    }
     if (src_names)
         string_list_free (src_names);
     if (dst_names)
@@ -2684,12 +2708,10 @@ out:
     g_free (gc_id);
 
     if (ret == 0) {
+        seaf_copy_manager_update_task_status (seaf->copy_mgr, task, TRUE, NULL);
         update_repo_size (dst_repo_id);
     } else {
-        if (task && !task->canceled) {
-            task->failed = TRUE;
-            set_failed_reason (&(task->failed_reason), err_str);
-        }
+        seaf_copy_manager_update_task_status (seaf->copy_mgr, task, FALSE, err_str);
     }
 
     return ret;
@@ -2849,6 +2871,13 @@ seaf_repo_manager_copy_file (SeafRepoManager *mgr,
     
     /* FAIL_IF_FILE_EXISTS(dst_repo->store_id, dst_repo->version,
                         dst_head_commit->root_id, dst_canon_path, dst_filename, NULL); */
+
+    if (should_ignore_file (dst_filename, NULL)) {
+        g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                     "Invalid dst_filename");
+        ret = -1;
+        goto out;
+    }
 
     if (strcmp (src_repo_id, dst_repo_id) == 0 ||
         is_virtual_repo_and_origin (src_repo, dst_repo)) {
@@ -3021,6 +3050,20 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
         goto out;
     }
 
+    for (ptr = dst_names; ptr; ptr = ptr->next) {
+        name = ptr->data;
+        if (strcmp(name, "") == 0) {
+            ret = -1;
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Empty dst_filenames");
+            goto out;
+        }
+        if (should_ignore_file (name, NULL)) {
+            ret = -1;
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid dst_filenames");
+            goto out;
+        }
+    }
+
     /* copy file within the same repo */
     if (src_repo == dst_repo ||
         is_virtual_repo_and_origin (src_repo, dst_repo)) {
@@ -3037,7 +3080,7 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
         src_dents = g_new0 (SeafDirent *, file_num);
         file_sizes = g_new0 (gint64, file_num);
 
-        dirent_hash = get_sub_dirents_hash_map (src_repo, src_path);
+        dirent_hash = get_sub_dirents_hash_map (src_repo, src_path, error);
         if (!dirent_hash) {
             ret = -1;
             goto out;
@@ -3054,6 +3097,8 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
             if (!src_dents[i]) {
                 ret = -1;
                 seaf_warning ("[copy files] File %s not Found.\n", name);
+                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                             "File %s does not exist", name);
                 goto out;
             }
             file_sizes[i] = (src_dents[i]->version > 0) ? src_dents[i]->size : -1;
@@ -3069,11 +3114,6 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
         i = 0;
         for (ptr = dst_names; ptr; ptr = ptr->next) {
             name = ptr->data;
-            if (strcmp(name, "") == 0) {
-                ret = -1;
-                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Empty dst_filenames");
-                goto out;
-            }
             /* duplicate src dirents with new names */
             dst_dents[i] = seaf_dirent_new (dir_version_from_repo_version (dst_repo->version),
                                             src_dents[i]->id, src_dents[i]->mode, name,
@@ -3089,9 +3129,9 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
                                    FALSE,
                                    NULL,
                                    error) < 0) {
-            if (!error)
+            if (error && !*error)
                 g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
-                             "failed to put dirents");
+                             "Failed to put dirents");
             ret = -1;
             goto out;
         }
@@ -3132,9 +3172,9 @@ seaf_repo_manager_copy_multiple_files (SeafRepoManager *mgr,
                                  dst_filenames,
                                  0,
                                  user,
-                                 NULL) < 0) { 
+                                 NULL) < 0) {
                 g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
-                             "Failed to move");
+                             "Failed to copy");
                 ret = -1;
                 goto out; 
             }
@@ -3189,6 +3229,7 @@ move_file_same_repo (const char *repo_id,
     char *root_id_after_put = NULL, *root_id = NULL;
     char buf[SEAF_PATH_MAX];
     int ret = 0, i = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -3202,6 +3243,8 @@ move_file_same_repo (const char *repo_id,
     }    
     if (*dst_path == '/') 
         dst_path = dst_path + 1; 
+
+    gc_id = seaf_repo_get_current_gc_id (repo);
 
     root_id_after_put = post_multi_files_recursive (repo, head_commit->root_id, dst_path, dent_list, user,
                                                     replace, &name_list);
@@ -3233,7 +3276,7 @@ move_file_same_repo (const char *repo_id,
     }
 
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0)
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0)
         ret = -1;
     
 out:
@@ -3244,6 +3287,7 @@ out:
         
     g_free (root_id_after_put);
     g_free (root_id);
+    g_free (gc_id);
     
     return ret;
 }
@@ -3320,8 +3364,11 @@ cross_repo_move (const char *src_repo_id,
     src_dents = g_new0 (SeafDirent *, file_num);
     dst_dents = g_new0 (SeafDirent *, file_num);
 
-    dirent_hash = get_sub_dirents_hash_map (src_repo, src_path);
+    GError *error = NULL;
+    dirent_hash = get_sub_dirents_hash_map (src_repo, src_path, &error);
     if (!dirent_hash) {
+        if (error)
+            g_clear_error (&error);
         err_str = COPY_ERR_INTERNAL;
         ret = -1;
         goto out;
@@ -3425,9 +3472,6 @@ cross_repo_move (const char *src_repo_id,
         goto out;
     }
 
-    if (task)
-        task->successful = TRUE;
-
     seaf_repo_manager_merge_virtual_repo (seaf->repo_mgr, src_repo_id, NULL);
 
 out:
@@ -3440,9 +3484,11 @@ out:
     if (dirent_hash)
         g_hash_table_unref(dirent_hash);
     g_free (src_dents);
-    for (i = 0; i < file_num; i++)
-        seaf_dirent_free(dst_dents[i]);
-    g_free (dst_dents);
+    if (dst_dents) {
+        for (i = 0; i < file_num; i++)
+            seaf_dirent_free(dst_dents[i]);
+        g_free (dst_dents);
+    }
     if (src_names)
         string_list_free (src_names);
     if (dst_names)
@@ -3450,12 +3496,10 @@ out:
     g_free (gc_id);
 
     if (ret == 0) {
+        seaf_copy_manager_update_task_status (seaf->copy_mgr, task, TRUE, NULL);
         update_repo_size (dst_repo_id);
     } else {
-        if (task && !task->canceled) {
-            task->failed = TRUE;
-            set_failed_reason (&(task->failed_reason), err_str);
-        }
+        seaf_copy_manager_update_task_status (seaf->copy_mgr, task, FALSE, err_str);
     }
 
     return ret;
@@ -3561,6 +3605,20 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
         goto out;
     }
 
+    for (ptr = dst_names; ptr; ptr = ptr->next) {
+        name = ptr->data;
+        if (strcmp(name, "") == 0) {
+            ret = -1;
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Empty dst_filenames");
+            goto out;
+        }
+        if (should_ignore_file (name, NULL)) {
+            ret = -1;
+            g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Invalid dst_filenames");
+            goto out;
+        }
+    }
+
     gboolean is_virtual_origin = is_virtual_repo_and_origin (src_repo, dst_repo);
     if (src_repo == dst_repo || is_virtual_origin) {
         /* get src dirents */
@@ -3576,7 +3634,7 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
         src_dents = g_new0 (SeafDirent *, file_num);
         file_sizes = g_new0 (gint64, file_num);
 
-        dirent_hash = get_sub_dirents_hash_map (src_repo, src_path);
+        dirent_hash = get_sub_dirents_hash_map (src_repo, src_path, error);
         if (!dirent_hash) {
             ret = -1;
             goto out;
@@ -3593,6 +3651,8 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
             if (!src_dents[i]) {
                 ret = -1;
                 seaf_warning ("[move files] File %s not Found.\n", name);
+                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS,
+                             "File %s does not exist", name);
                 goto out;
             }
             file_sizes[i] = (src_dents[i]->version > 0) ? src_dents[i]->size : -1;
@@ -3603,11 +3663,6 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
         i = 0;
         for (ptr = dst_names; ptr; ptr = ptr->next) {
             name = ptr->data;
-            if (strcmp(name, "") == 0) {
-                ret = -1;
-                g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_BAD_ARGS, "Empty dst_filenames");
-                goto out;
-            }
             /* duplicate src dirents with new names */
             dst_dents[i] = seaf_dirent_new (dir_version_from_repo_version (dst_repo->version),
                                             src_dents[i]->id, src_dents[i]->mode, name,
@@ -3621,6 +3676,9 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
                                      src_canon_path, src_dents,
                                      dst_canon_path, dst_dents,
                                      file_num, replace, user, error) < 0) {
+                if (error && !*error)
+                    g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
+                                 "Failed to move files within the same repo");
                 ret = -1;
                 goto out;
             }
@@ -3634,7 +3692,10 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
                                        user,
                                        FALSE,
                                        NULL,
-                                       NULL) < 0) {
+                                       error) < 0) {
+                if (error && !*error)
+                    g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
+                                 "Failed to put dirents");
                 ret = -1;
                 goto out;
             }
@@ -3642,6 +3703,9 @@ seaf_repo_manager_move_multiple_files (SeafRepoManager *mgr,
 
             if (seaf_repo_manager_del_file (mgr, src_repo->id, src_path,
                                             src_filenames, user, error) < 0) {
+                if (error && !*error)
+                    g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL,
+                                 "Failed to delete file");
                 ret = -1;
                 goto out;
             }
@@ -3750,6 +3814,7 @@ seaf_repo_manager_mkdir_with_parents (SeafRepoManager *mgr,
     GList *iter_list = NULL;
     char *uncre_dir;
     int ret = 0; 
+    char *gc_id = NULL;
 
     if (new_dir_path[0] == '/') {
         seaf_warning ("[mkdir with parent] Invalid relative path %s.\n", new_dir_path);
@@ -3824,6 +3889,8 @@ seaf_repo_manager_mkdir_with_parents (SeafRepoManager *mgr,
         memcpy (new_root_id, head_commit->root_id, 40);
         new_root_id[40] = '\0';
 
+        gc_id = seaf_repo_get_current_gc_id (repo);
+
         for (iter_list = uncre_dir_list; iter_list; iter_list = iter_list->next) {
             uncre_dir = iter_list->data;
             new_dent = seaf_dirent_new (dir_version_from_repo_version(repo->version),
@@ -3858,7 +3925,7 @@ seaf_repo_manager_mkdir_with_parents (SeafRepoManager *mgr,
         /* Commit. */
         snprintf(buf, SEAF_PATH_MAX, "Added directory \"%s\"", relative_dir_can);
         if (gen_new_commit (repo_id, head_commit, root_id,
-                            user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                            user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
             ret = -1;
             g_free (root_id);
             goto out;
@@ -3883,6 +3950,7 @@ out:
         g_free (parent_dir_can);
     if (abs_path)
         g_free (abs_path);
+    g_free (gc_id);
 
     return ret;
 }
@@ -3902,6 +3970,7 @@ seaf_repo_manager_post_dir (SeafRepoManager *mgr,
     char *root_id = NULL;
     SeafDirent *new_dent = NULL;
     int ret = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -3925,6 +3994,8 @@ seaf_repo_manager_post_dir (SeafRepoManager *mgr,
                                     (gint64)time(NULL), NULL, -1);
     }
 
+    gc_id = seaf_repo_get_current_gc_id (repo);
+
     root_id = do_post_file (repo,
                             head_commit->root_id, canon_path, new_dent);
     if (!root_id) {
@@ -3939,7 +4010,7 @@ seaf_repo_manager_post_dir (SeafRepoManager *mgr,
     /* Commit. */
     snprintf(buf, SEAF_PATH_MAX, "Added directory \"%s\"", new_dir_name);
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -3954,6 +4025,7 @@ out:
     seaf_dirent_free (new_dent);
     g_free (root_id);
     g_free (canon_path);
+    g_free (gc_id);
 
     return ret;
 }
@@ -3973,6 +4045,7 @@ seaf_repo_manager_post_empty_file (SeafRepoManager *mgr,
     char *root_id = NULL;
     SeafDirent *new_dent = NULL;
     int ret = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -3998,6 +4071,8 @@ seaf_repo_manager_post_empty_file (SeafRepoManager *mgr,
                                     (gint64)time(NULL), user, 0);
     }
 
+    gc_id = seaf_repo_get_current_gc_id (repo);
+
     root_id = do_post_file (repo,
                             head_commit->root_id, canon_path, new_dent);
     if (!root_id) {
@@ -4011,7 +4086,7 @@ seaf_repo_manager_post_empty_file (SeafRepoManager *mgr,
     /* Commit. */
     snprintf(buf, SEAF_PATH_MAX, "Added \"%s\"", new_file_name);
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -4028,6 +4103,7 @@ out:
     seaf_dirent_free (new_dent);
     g_free (root_id);
     g_free (canon_path);
+    g_free (gc_id);
 
     return ret;
 }
@@ -4164,6 +4240,7 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
     char buf[SEAF_PATH_MAX];
     int mode = 0;
     int ret = 0;
+    char *gc_id = NULL;
 
     if (strcmp(oldname, newname) == 0)
         return 0;
@@ -4187,6 +4264,8 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
     FAIL_IF_FILE_EXISTS(repo->store_id, repo->version,
                         head_commit->root_id, canon_path, newname, NULL);
 
+    gc_id = seaf_repo_get_current_gc_id (repo);
+
     root_id = do_rename_file (repo, head_commit->root_id, canon_path,
                               oldname, newname);
     if (!root_id) {
@@ -4204,7 +4283,7 @@ seaf_repo_manager_rename_file (SeafRepoManager *mgr,
     }
 
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -4218,6 +4297,7 @@ out:
         seaf_commit_unref (head_commit);
     g_free (canon_path);
     g_free (root_id);
+    g_free (gc_id);
 
     return ret;
 }
@@ -4518,6 +4598,7 @@ seaf_repo_manager_update_dir (SeafRepoManager *mgr,
     char *root_id = NULL;
     char *commit_desc = NULL;
     int ret = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     const char *base = head_id ? head_id : repo->head->commit_id;
@@ -4549,6 +4630,8 @@ seaf_repo_manager_update_dir (SeafRepoManager *mgr,
                                 new_dir_id, S_IFDIR, dirname,
                                 (gint64)time(NULL), NULL, -1);
 
+    gc_id = seaf_repo_get_current_gc_id (repo);
+
     root_id = do_put_file (repo, head_commit->root_id, canon_path, new_dent);
     if (!root_id) {
         seaf_warning ("[update dir] Failed to put file.\n");
@@ -4563,7 +4646,7 @@ seaf_repo_manager_update_dir (SeafRepoManager *mgr,
         commit_desc = g_strdup("Auto merge by system");
 
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, commit_desc, new_commit_id, TRUE, FALSE, NULL, error) < 0) {
+                        user, commit_desc, new_commit_id, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         g_free (commit_desc);
         goto out;
@@ -4577,6 +4660,7 @@ out:
     g_free (canon_path);
     g_free (dirname);
     g_free (root_id);
+    g_free (gc_id);
 
     if (ret == 0)
         update_repo_size (repo_id);
@@ -4945,6 +5029,7 @@ seaf_repo_manager_revert_file (SeafRepoManager *mgr,
     gboolean parent_dir_exist = FALSE;
     gboolean skipped = FALSE;
     int ret = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -5004,6 +5089,8 @@ seaf_repo_manager_revert_file (SeafRepoManager *mgr,
         ret = -1;
         goto out;
     }
+
+    gc_id = seaf_repo_get_current_gc_id (repo);
     
     if (!parent_dir_exist) {
         /* When parent dir does not exist, create the parent dir first. */
@@ -5068,7 +5155,7 @@ seaf_repo_manager_revert_file (SeafRepoManager *mgr,
 #endif
     snprintf(buf, SEAF_PATH_MAX, "Reverted file \"%s\" to status at %s", filename, time_str);
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -5086,6 +5173,7 @@ out:
     g_free (root_id);
     g_free (parent_dir);
     g_free (filename);
+    g_free (gc_id);
 
     g_free (canon_path);
     seaf_dirent_free (old_dent);
@@ -5177,6 +5265,7 @@ seaf_repo_manager_revert_dir (SeafRepoManager *mgr,
     gboolean parent_dir_exist = FALSE;
     gboolean skipped = FALSE;
     int ret = 0;
+    char *gc_id = NULL;
 
     GET_REPO_OR_FAIL(repo, repo_id);
     GET_COMMIT_OR_FAIL(head_commit, repo->id, repo->version, repo->head->commit_id);
@@ -5230,6 +5319,8 @@ seaf_repo_manager_revert_dir (SeafRepoManager *mgr,
         ret = -1;
         goto out;
     }
+
+    gc_id = seaf_repo_get_current_gc_id (repo);
     
     if (!parent_dir_exist) {
         /* When parent dir does not exist, create the parent dir first. */
@@ -5290,7 +5381,7 @@ seaf_repo_manager_revert_dir (SeafRepoManager *mgr,
     /* Commit. */
     snprintf(buf, SEAF_PATH_MAX, "Recovered deleted directory \"%s\"", dirname);
     if (gen_new_commit (repo_id, head_commit, root_id,
-                        user, buf, NULL, TRUE, FALSE, NULL, error) < 0) {
+                        user, buf, NULL, TRUE, TRUE, gc_id, error) < 0) {
         ret = -1;
         goto out;
     }
@@ -5308,6 +5399,7 @@ out:
     g_free (root_id);
     g_free (parent_dir);
     g_free (dirname);
+    g_free (gc_id);
 
     g_free (canon_path);
     seaf_dirent_free (old_dent);
@@ -5758,12 +5850,14 @@ detect_rename_revision (SeafRepo *repo,
         rc = diff_commits (p1, commit, &diff_res, FALSE);
         seaf_commit_unref (p1);
         if (rc < 0) {
+            g_list_free_full (diff_res, (GDestroyNotify)diff_entry_free);
             seaf_warning ("Failed to diff.\n");
             return FALSE;
         }
     } else {
         rc = diff_merge (commit, &diff_res, FALSE);
         if (rc < 0) {
+            g_list_free_full (diff_res, (GDestroyNotify)diff_entry_free);
             seaf_warning ("Failed to diff merge.\n");
             return FALSE;
         }
@@ -6943,4 +7037,3 @@ seaf_repo_diff (SeafRepo *repo, const char *old, const char *new, int fold_dir_r
 
     return diff_entries;
 }
-

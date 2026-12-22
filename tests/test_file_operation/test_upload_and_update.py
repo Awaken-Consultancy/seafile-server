@@ -1,5 +1,6 @@
 import pytest
 import requests
+import json
 import os
 import time
 from tests.config import USER
@@ -276,6 +277,50 @@ def test_ajax(repo):
     time.sleep(1)
     del_repo_files(repo.id)
     del_local_files()
+
+@pytest.mark.parametrize('endpoint', ['upload-api', 'upload-blks-api'])
+@pytest.mark.parametrize('ignore_replace,replace', [
+    (True, '1'),
+    (True, '2'),
+    (False, '1'),
+    (None, '1'),
+])
+def test_upload_ignore_replace(repo, endpoint, ignore_replace, replace):
+    def upload(endpoint, token_options, fields, params):
+        token = api.get_fileserver_access_token(
+            repo.id, json.dumps(token_options), 'upload', USER, False)
+        url = 'http://127.0.0.1:8082/{}/{}'.format(endpoint, token)
+        encoder = MultipartEncoder(fields=fields)
+        response = requests.post(url, params=params, data=encoder,
+                                 headers={'Content-Type': encoder.content_type},
+                                 timeout=30)
+        assert response.status_code == 200, response.text
+
+    token_options = {'parent_dir': '/'}
+    upload('upload-api', token_options, {
+        'parent_dir': '/',
+        'file': (file_name, b'original content', 'application/octet-stream'),
+    }, {})
+    original_id = api.get_dirent_by_path(repo.id, '/' + file_name).obj_id
+    assert original_id and original_id != file_id
+
+    if ignore_replace is not None:
+        token_options['ignore_replace'] = ignore_replace
+    fields = {'parent_dir': '/', 'replace': replace}
+    params = {}
+    if endpoint == 'upload-blks-api':
+        fields.update(file_name=file_name, file_size='0', blockids='[]')
+        params['commitonly'] = '1'
+    else:
+        fields['file'] = (file_name, b'', 'application/octet-stream')
+    upload(endpoint, token_options, fields, params)
+
+    if ignore_replace:
+        assert api.get_dirent_by_path(repo.id, '/' + file_name).obj_id == original_id
+        assert api.get_dirent_by_path(repo.id, '/' + file_name_not_replaced).obj_id == file_id
+    else:
+        assert api.get_dirent_by_path(repo.id, '/' + file_name).obj_id == file_id
+
 
 def test_api(repo):
     create_test_file()
@@ -609,6 +654,58 @@ def test_api_mtime(repo):
     dent = api.get_dirent_by_path(repo.id, '/' + file_name)
 
     assert dent.mtime == 1695809905
+
+@pytest.mark.parametrize('is_ajax', [True, False])
+@pytest.mark.parametrize('mtime_list,expected_mtimes', [
+    pytest.param(
+        '2023-09-27T18:18:25+08:00,2023-09-27T18:18:26+08:00',
+        [1695809905, 1695809906], id='comma-separated'),
+    pytest.param(
+        ' \t2023-09-27T18:18:25+08:00 ,\t2023-09-27T18:18:26+08:00 ',
+        [1695809905, 1695809906], id='optional-whitespace'),
+    pytest.param(
+        ',2023-09-27T18:18:26+08:00',
+        [None, 1695809906], id='empty-first-item'),
+    pytest.param(
+        '2023-09-27T18:18:25+08:00,',
+        [1695809905, None], id='empty-last-item'),
+    pytest.param(
+        'invalid,2023-09-27T18:18:26+08:00',
+        [None, 1695809906], id='invalid-item'),
+    pytest.param(
+        '2023-09-27T18:18:25+08:00',
+        [None, None], id='count-mismatch'),
+    pytest.param(
+        '["2023-09-27T18:18:25+08:00","2023-09-27T18:18:26+08:00"]',
+        [None, None], id='json-not-supported'),
+])
+def test_multi_upload_mtime_list(repo, is_ajax, mtime_list, expected_mtimes):
+    names = ['first.txt', 'second.txt']
+    token = api.get_fileserver_access_token(
+        repo.id, '{"parent_dir":"/"}', 'upload', USER, False)
+    endpoint = 'upload-aj' if is_ajax else 'upload-api'
+    url = 'http://127.0.0.1:8082/{}/{}'.format(endpoint, token)
+    encoder = MultipartEncoder(fields=[
+        ('parent_dir', '/'),
+        ('last_modify_list', mtime_list),
+        ('file', (names[0], b'first content', 'application/octet-stream')),
+        ('file', (names[1], b'second content', 'application/octet-stream')),
+    ])
+    started = int(time.time())
+    response = requests.post(url, params={'ret-json': '1'}, data=encoder,
+                             headers={'Content-Type': encoder.content_type},
+                             timeout=30)
+    finished = int(time.time())
+    assert response.status_code == 200, response.text
+    assert {item['name'] for item in response.json()} == set(names)
+    for name, expected in zip(names, expected_mtimes):
+        dent = api.get_dirent_by_path(repo.id, '/' + name)
+        assert dent is not None
+        if expected is None:
+            assert started <= dent.mtime <= finished
+        else:
+            assert dent.mtime == expected
+
 
 @pytest.mark.parametrize('is_ajax', [True, False])
 def test_resumable_upload_offset_invalid(repo, is_ajax):

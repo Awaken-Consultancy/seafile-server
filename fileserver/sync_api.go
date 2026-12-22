@@ -38,15 +38,16 @@ const (
 )
 
 const (
-	seafileServerChannelEvent  = "seaf_server.event"
-	seafileServerChannelStats  = "seaf_server.stats"
-	emptySHA1                  = "0000000000000000000000000000000000000000"
-	tokenExpireTime            = 7200
-	permExpireTime             = 7200
-	virtualRepoExpireTime      = 7200
-	syncAPICleaningIntervalSec = 300
-	maxObjectPackSize          = 1 << 20 // 1MB
-	fsIdWorkers                = 10
+	seafileServerChannelEvent   = "seaf_server.event"
+	seafileServerChannelStats   = "seaf_server.stats"
+	emptySHA1                   = "0000000000000000000000000000000000000000"
+	tokenExpireTime             = 7200
+	permExpireTime              = 7200
+	virtualRepoExpireTime       = 7200
+	syncAPICleaningIntervalSec  = 300
+	maxObjectPackSize           = 1 << 20  // 1MB
+	maxHeadCommitsMultiBodySize = 10 << 20 // 10MB
+	fsIdWorkers                 = 10
 )
 
 var (
@@ -100,18 +101,17 @@ func syncAPIInit() {
 }
 
 type calResult struct {
-	user string
-	err  *appError
+	fsIDs *[]any
+	err   *appError
 }
 
 func getFsId(args ...interface{}) error {
-	if len(args) < 3 {
+	if len(args) < 2 {
 		return nil
 	}
 
 	resChan := args[0].(chan *calResult)
-	rsp := args[1].(http.ResponseWriter)
-	r := args[2].(*http.Request)
+	r := args[1].(*http.Request)
 
 	queries := r.URL.Query()
 
@@ -119,7 +119,7 @@ func getFsId(args ...interface{}) error {
 	if !utils.IsObjectIDValid(serverHead) {
 		msg := "Invalid server-head parameter."
 		appErr := &appError{nil, msg, http.StatusBadRequest}
-		resChan <- &calResult{"", appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 
@@ -127,7 +127,7 @@ func getFsId(args ...interface{}) error {
 	if clientHead != "" && !utils.IsObjectIDValid(clientHead) {
 		msg := "Invalid client-head parameter."
 		appErr := &appError{nil, msg, http.StatusBadRequest}
-		resChan <- &calResult{"", appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 
@@ -141,19 +141,19 @@ func getFsId(args ...interface{}) error {
 	repoID := vars["repoid"]
 	user, appErr := validateToken(r, repoID, false)
 	if appErr != nil {
-		resChan <- &calResult{user, appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 	appErr = checkPermission(repoID, user, "download", false)
 	if appErr != nil {
-		resChan <- &calResult{user, appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 	repo := repomgr.Get(repoID)
 	if repo == nil {
 		err := fmt.Errorf("Failed to find repo %.8s", repoID)
 		appErr := &appError{err, "", http.StatusInternalServerError}
-		resChan <- &calResult{user, appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 	ret, err := calculateSendObjectList(r.Context(), repo, serverHead, clientHead, dirOnly)
@@ -161,33 +161,15 @@ func getFsId(args ...interface{}) error {
 		if !errors.Is(err, context.Canceled) {
 			err := fmt.Errorf("Failed to get fs id list: %w", err)
 			appErr := &appError{err, "", http.StatusInternalServerError}
-			resChan <- &calResult{user, appErr}
+			resChan <- &calResult{err: appErr}
 			return nil
 		}
 		appErr := &appError{nil, "", http.StatusInternalServerError}
-		resChan <- &calResult{user, appErr}
+		resChan <- &calResult{err: appErr}
 		return nil
 	}
 
-	var objList []byte
-	if ret != nil {
-		objList, err = json.Marshal(ret)
-		if err != nil {
-			appErr := &appError{err, "", http.StatusInternalServerError}
-			resChan <- &calResult{user, appErr}
-			return nil
-		}
-	} else {
-		// when get obj list is nil, return []
-		objList = []byte{'[', ']'}
-	}
-
-	rsp.Header().Set("Content-Length", strconv.Itoa(len(objList)))
-	rsp.WriteHeader(http.StatusOK)
-	rsp.Write(objList)
-
-	resChan <- &calResult{user, nil}
-
+	resChan <- &calResult{fsIDs: &ret}
 	return nil
 }
 
@@ -241,10 +223,11 @@ func permissionCheckCB(rsp http.ResponseWriter, r *http.Request) *appError {
 	if err != nil {
 		return err
 	}
+
+	token := getAuthToken(r)
 	ip := getClientIPAddr(r)
 	if ip == "" {
-		token := r.Header.Get("Seafile-Repo-Token")
-		err := fmt.Errorf("%s failed to get client ip", token)
+		err := errors.New("failed to get client ip")
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
@@ -252,7 +235,6 @@ func permissionCheckCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		onRepoOper("repo-download-sync", repoID, user, ip, clientName)
 	}
 	if clientID != "" && clientName != "" {
-		token := r.Header.Get("Seafile-Repo-Token")
 		exists, err := repomgr.TokenPeerInfoExists(token)
 		if err != nil {
 			err := fmt.Errorf("Failed to check whether token %s peer info exist: %v", token, err)
@@ -469,10 +451,13 @@ func recvFSCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		err := fmt.Errorf("Failed to get repo store id by repo id %s: %v", repoID, err)
 		return &appError{err, "", http.StatusInternalServerError}
 	}
-	fsBuf, err := io.ReadAll(r.Body)
+	fsBuf, err := io.ReadAll(http.MaxBytesReader(rsp, r.Body, fsmgr.FSContentLimit))
 	if err != nil {
 		return &appError{nil, err.Error(), http.StatusBadRequest}
 	}
+
+	verifier := fsmgr.GetFSVerifier()
+	defer fsmgr.ReturnFSVerifier(verifier)
 
 	for len(fsBuf) > 44 {
 		objID := string(fsBuf[:40])
@@ -481,29 +466,31 @@ func recvFSCB(rsp http.ResponseWriter, r *http.Request) *appError {
 			return &appError{nil, msg, http.StatusBadRequest}
 		}
 
-		var objSize uint32
-		sizeBuffer := bytes.NewBuffer(fsBuf[40:44])
-		if err := binary.Read(sizeBuffer, binary.BigEndian, &objSize); err != nil {
-			msg := fmt.Sprintf("Failed to read fs obj size: %v", err)
-			return &appError{nil, msg, http.StatusBadRequest}
-		}
-
-		if len(fsBuf) < int(44+objSize) {
+		objSize := binary.BigEndian.Uint32(fsBuf[40:44])
+		if objSize == 0 || uint64(objSize) > uint64(len(fsBuf)-44) {
 			msg := "Request body size invalid"
 			return &appError{nil, msg, http.StatusBadRequest}
 		}
+		end := 44 + uint64(objSize)
 
 		if exists, _ := fsmgr.Exists(storeID, objID); exists {
-			fsBuf = fsBuf[44+objSize:]
+			fsBuf = fsBuf[end:]
 			continue
 		}
 
-		objBuffer := bytes.NewBuffer(fsBuf[44 : 44+objSize])
+		objData := fsBuf[44:end]
+		if err := verifier.Verify(objID, objData); err != nil {
+			log.Warnf("Failed to verify fs obj %.8s:%s: %v", storeID, objID, err)
+			msg := fmt.Sprintf("Invalid fs obj %s", objID)
+			return &appError{nil, msg, http.StatusBadRequest}
+		}
+
+		objBuffer := bytes.NewReader(objData)
 		if err := fsmgr.WriteRaw(storeID, objID, objBuffer); err != nil {
 			err := fmt.Errorf("Failed to write fs obj %s:%s : %v", storeID, objID, err)
 			return &appError{err, "", http.StatusInternalServerError}
 		}
-		fsBuf = fsBuf[44+objSize:]
+		fsBuf = fsBuf[end:]
 	}
 	if len(fsBuf) == 0 {
 		rsp.WriteHeader(http.StatusOK)
@@ -631,6 +618,7 @@ func packFSCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		}
 	}
 
+	rsp.Header().Set("Content-Type", "application/octet-stream")
 	rsp.Header().Set("Content-Length", strconv.Itoa(data.Len()))
 	rsp.WriteHeader(http.StatusOK)
 	rsp.Write(data.Bytes())
@@ -638,34 +626,37 @@ func packFSCB(rsp http.ResponseWriter, r *http.Request) *appError {
 }
 
 func headCommitsMultiCB(rsp http.ResponseWriter, r *http.Request) *appError {
+	body := http.MaxBytesReader(rsp, r.Body, maxHeadCommitsMultiBodySize)
 	var repoIDList []string
-	if err := json.NewDecoder(r.Body).Decode(&repoIDList); err != nil {
+	if err := json.NewDecoder(body).Decode(&repoIDList); err != nil {
 		return &appError{err, "", http.StatusBadRequest}
 	}
 	if len(repoIDList) == 0 {
 		return &appError{nil, "", http.StatusBadRequest}
 	}
 
-	var repoIDs strings.Builder
+	var placeholders strings.Builder
+	args := make([]any, len(repoIDList))
 	for i := 0; i < len(repoIDList); i++ {
 		if !utils.IsValidUUID(repoIDList[i]) {
 			return &appError{nil, "", http.StatusBadRequest}
 		}
 		if i == 0 {
-			repoIDs.WriteString(fmt.Sprintf("'%s'", repoIDList[i]))
+			placeholders.WriteString("?")
 		} else {
-			repoIDs.WriteString(fmt.Sprintf(",'%s'", repoIDList[i]))
+			placeholders.WriteString(",?")
 		}
+		args[i] = repoIDList[i]
 	}
 
 	sqlStr := fmt.Sprintf(
 		"SELECT repo_id, commit_id FROM Branch WHERE name='master' AND "+
-			"repo_id IN (%s) LOCK IN SHARE MODE",
-		repoIDs.String())
+			"repo_id IN (%s)",
+		placeholders.String())
 
 	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
 	defer cancel()
-	rows, err := seafileDB.QueryContext(ctx, sqlStr)
+	rows, err := seafileDB.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		err := fmt.Errorf("Failed to get commit id: %v", err)
 		return &appError{err, "", http.StatusInternalServerError}
@@ -677,9 +668,11 @@ func headCommitsMultiCB(rsp http.ResponseWriter, r *http.Request) *appError {
 	var repoID string
 	var commitID string
 	for rows.Next() {
-		if err := rows.Scan(&repoID, &commitID); err == nil {
-			commitIDMap[repoID] = commitID
+		if err := rows.Scan(&repoID, &commitID); err != nil {
+			err := fmt.Errorf("Failed to get commit id: %v", err)
+			return &appError{err, "", http.StatusInternalServerError}
 		}
+		commitIDMap[repoID] = commitID
 	}
 
 	if err := rows.Err(); err != nil {
@@ -762,11 +755,27 @@ func getJWTTokenCB(rsp http.ResponseWriter, r *http.Request) *appError {
 }
 
 func getFsObjIDCB(rsp http.ResponseWriter, r *http.Request) *appError {
-	recvChan := make(chan *calResult)
+	recvChan := make(chan *calResult, 1)
 
-	calFsIdPool.AddTask(recvChan, rsp, r)
+	calFsIdPool.AddTask(recvChan, r)
 	result := <-recvChan
-	return result.err
+	if result.err != nil {
+		return result.err
+	}
+
+	objList := []byte{'[', ']'}
+	if *result.fsIDs != nil {
+		var err error
+		objList, err = json.Marshal(result.fsIDs)
+		if err != nil {
+			return &appError{err, "", http.StatusInternalServerError}
+		}
+	}
+
+	rsp.Header().Set("Content-Length", strconv.Itoa(len(objList)))
+	rsp.WriteHeader(http.StatusOK)
+	rsp.Write(objList)
+	return nil
 }
 
 func headCommitOperCB(rsp http.ResponseWriter, r *http.Request) *appError {
@@ -811,6 +820,11 @@ func putSendBlockCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		return appErr
 	}
 
+	if !utils.IsObjectIDValid(blockID) {
+		msg := fmt.Sprintf("Block id %s is invalid", blockID)
+		return &appError{nil, msg, http.StatusBadRequest}
+	}
+
 	storeID, err := getRepoStoreID(repoID)
 	if err != nil {
 		err := fmt.Errorf("Failed to get repo store id by repo id %s: %v", repoID, err)
@@ -821,7 +835,12 @@ func putSendBlockCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		return nil
 	}
 
-	if err := blockmgr.Write(storeID, blockID, r.Body); err != nil {
+	reader := blockmgr.NewBlockReader(r.Body, blockID)
+	if err := blockmgr.Write(storeID, blockID, reader); err != nil {
+		if errors.Is(err, blockmgr.ErrIDMismatch) {
+			log.Warnf("Failed to write block %.8s:%s: %v", storeID, blockID, err)
+			return &appError{nil, err.Error(), http.StatusBadRequest}
+		}
 		err := fmt.Errorf("Failed to write block %.8s:%s: %v", storeID, blockID, err)
 		return &appError{err, "", http.StatusInternalServerError}
 	}
@@ -875,20 +894,16 @@ func getBlockInfo(rsp http.ResponseWriter, r *http.Request) *appError {
 }
 
 func getRepoStoreID(repoID string) (string, error) {
-	var storeID string
+	now := time.Now().Unix()
 
 	if value, ok := virtualRepoInfoCache.Load(repoID); ok {
-		if info, ok := value.(*virtualRepoInfo); ok {
+		if info, ok := value.(*virtualRepoInfo); ok && now < info.expireTime {
 			if info.storeID != "" {
-				storeID = info.storeID
-			} else {
-				storeID = repoID
+				return info.storeID, nil
 			}
-			info.expireTime = time.Now().Unix() + virtualRepoExpireTime
+			return repoID, nil
 		}
-	}
-	if storeID != "" {
-		return storeID, nil
+		virtualRepoInfoCache.Delete(repoID)
 	}
 
 	var vInfo virtualRepoInfo
@@ -907,8 +922,8 @@ func getRepoStoreID(repoID string) (string, error) {
 		return "", err
 	}
 
-	if !rID.Valid || !originRepoID.Valid {
-		return "", nil
+	if !rID.Valid || !originRepoID.Valid || !utils.IsValidUUID(originRepoID.String) {
+		return "", errors.New("invalid store id")
 	}
 
 	vInfo.storeID = originRepoID.String
@@ -939,16 +954,33 @@ func publishStatsEvent(rData *statsEventData) {
 	}
 }
 
-func saveLastGCID(repoID, token string) error {
-	repo := repomgr.Get(repoID)
-	if repo == nil {
-		return fmt.Errorf("failed to get repo: %s", repoID)
+// validateCommit keeps a client from replacing the encryption settings of a
+// library. It only applies to a commit that becomes the head as it is: a
+// client may still upload edits it made before the password was changed, and
+// the merge takes the settings from the current head.
+func validateCommit(commit, head *commitmgr.Commit) error {
+	// The C fileserver omits encrypted for unencrypted libraries.
+	encrypted, headEncrypted := commit.Encrypted, head.Encrypted
+	if encrypted == "" {
+		encrypted = "false"
 	}
-	gcID, err := repomgr.GetCurrentGCID(repo.StoreID)
-	if err != nil {
-		return err
+	if headEncrypted == "" {
+		headEncrypted = "false"
 	}
-	return repomgr.SetLastGCID(repoID, token, gcID)
+
+	if commit.Version != head.Version ||
+		encrypted != headEncrypted ||
+		commit.EncVersion != head.EncVersion ||
+		commit.Magic != head.Magic ||
+		commit.RandomKey != head.RandomKey ||
+		commit.Salt != head.Salt ||
+		commit.PwdHash != head.PwdHash ||
+		commit.PwdHashAlgo != head.PwdHashAlgo ||
+		commit.PwdHashParams != head.PwdHashParams {
+		return errors.New("commit metadata does not match current commit")
+	}
+
+	return nil
 }
 
 func putCommitCB(rsp http.ResponseWriter, r *http.Request) *appError {
@@ -964,7 +996,7 @@ func putCommitCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		return appErr
 	}
 
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(http.MaxBytesReader(rsp, r.Body, 10*1024*1024))
 	if err != nil {
 		return &appError{nil, err.Error(), http.StatusBadRequest}
 	}
@@ -978,17 +1010,28 @@ func putCommitCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		msg := "The repo id in commit does not match current repo id"
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
+	if commit.CommitID != commitID {
+		msg := "The commit id in commit does not match current commit id"
+		return &appError{nil, msg, http.StatusBadRequest}
+	}
+
+	repo := repomgr.Get(repoID)
+	if repo == nil {
+		err := fmt.Errorf("Failed to get repo %s", repoID)
+		return &appError{err, "", http.StatusInternalServerError}
+	}
 
 	if err := commitmgr.Save(commit); err != nil {
 		err := fmt.Errorf("Failed to add commit %s: %v", commitID, err)
 		return &appError{err, "", http.StatusInternalServerError}
 	} else {
-		token := r.Header.Get("Seafile-Repo-Token")
-		if token == "" {
-			token = utils.GetAuthorizationToken(r.Header)
+		token := getAuthToken(r)
+		gcID, err := repomgr.GetCurrentGCID(repo.StoreID)
+		if err != nil {
+			return &appError{err, "", http.StatusInternalServerError}
 		}
-		if err := saveLastGCID(repoID, token); err != nil {
-			err := fmt.Errorf("Failed to save gc id: %v", err)
+		if err := repomgr.SetLastGCID(repoID, token, gcID); err != nil {
+			err := fmt.Errorf("Failed to save gc id: %w", err)
 			return &appError{err, "", http.StatusInternalServerError}
 		}
 	}
@@ -1043,7 +1086,7 @@ func putUpdateBranchCB(rsp http.ResponseWriter, r *http.Request) *appError {
 	}
 
 	appErr = checkPermission(repoID, user, "upload", false)
-	if appErr != nil && appErr.Code == http.StatusForbidden {
+	if appErr != nil {
 		return appErr
 	}
 
@@ -1065,7 +1108,12 @@ func putUpdateBranchCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		return &appError{err, "", http.StatusInternalServerError}
 	}
 
-	if includeInvalidPath(base, newCommit) {
+	invalid, err := includeInvalidPath(base, newCommit)
+	if err != nil {
+		err := fmt.Errorf("failed to check invalid path for repo %s: %w", repoID, err)
+		return &appError{err, "", http.StatusInternalServerError}
+	}
+	if invalid {
 		msg := "Dir or file name is .."
 		return &appError{nil, msg, http.StatusBadRequest}
 	}
@@ -1086,10 +1134,7 @@ func putUpdateBranchCB(rsp http.ResponseWriter, r *http.Request) *appError {
 		}
 	}
 
-	token := r.Header.Get("Seafile-Repo-Token")
-	if token == "" {
-		token = utils.GetAuthorizationToken(r.Header)
-	}
+	token := getAuthToken(r)
 	if err := fastForwardOrMerge(user, token, repo, base, newCommit); err != nil {
 		if errors.Is(err, ErrGCConflict) {
 			return &appError{nil, "GC Conflict.\n", http.StatusConflict}
@@ -1125,7 +1170,7 @@ func checkBlocks(ctx context.Context, repo *repomgr.Repo, base, remote *commitmg
 	opt.Data = aux
 
 	trees := []string{base.RootID, remote.RootID}
-	if err := diff.DiffTrees(trees, opt); err != nil {
+	if err := diff.DiffTrees(len(trees), trees, opt); err != nil {
 		return "", err
 	}
 
@@ -1207,31 +1252,35 @@ func checkDirCB(ctx context.Context, baseDir string, dirs []*fsmgr.SeafDirent, d
 	return nil
 }
 
-func includeInvalidPath(baseCommit, newCommit *commitmgr.Commit) bool {
+func includeInvalidPath(baseCommit, newCommit *commitmgr.Commit) (bool, error) {
 	var results []*diff.DiffEntry
-	if err := diff.DiffCommits(baseCommit, newCommit, &results, true); err != nil {
+	if err := diff.DiffCommits(baseCommit, newCommit, &results, false); err != nil {
 		log.Infof("Failed to diff commits: %v", err)
-		return false
+		return true, err
 	}
 
 	for _, entry := range results {
 		if entry.NewName != "" {
 			if shouldIgnore(entry.NewName) {
-				return true
+				return true, nil
 			}
 		} else {
+			if entry.Status == diff.DiffStatusDeleted || entry.Status == diff.DiffStatusDirDeleted {
+				continue
+			}
 			if shouldIgnore(entry.Name) {
-				return true
+				return true, nil
 			}
 		}
 	}
 
-	return false
+	return false, nil
 }
 
 func getHeadCommit(rsp http.ResponseWriter, r *http.Request) *appError {
 	vars := mux.Vars(r)
 	repoID := vars["repoid"]
+
 	sqlStr := "SELECT EXISTS(SELECT 1 FROM Repo WHERE repo_id=?)"
 	var exists bool
 	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
@@ -1278,17 +1327,18 @@ func getHeadCommit(rsp http.ResponseWriter, r *http.Request) *appError {
 }
 
 func checkPermission(repoID, user, op string, skipCache bool) *appError {
-	var info *permInfo
+	now := time.Now().Unix()
+	cacheKey := fmt.Sprintf("%s:%s:%s", repoID, user, op)
 	if !skipCache {
-		if value, ok := permCache.Load(fmt.Sprintf("%s:%s:%s", repoID, user, op)); ok {
-			info = value.(*permInfo)
+		if value, ok := permCache.Load(cacheKey); ok {
+			if info, ok := value.(*permInfo); ok && now < info.expireTime {
+				return nil
+			}
+			permCache.Delete(cacheKey)
 		}
 	}
-	if info != nil {
-		return nil
-	}
 
-	permCache.Delete(fmt.Sprintf("%s:%s:%s", repoID, user, op))
+	permCache.Delete(cacheKey)
 
 	if op == "upload" {
 		status, err := repomgr.GetRepoStatus(repoID)
@@ -1306,55 +1356,65 @@ func checkPermission(repoID, user, op string, skipCache bool) *appError {
 		if perm == "r" && op == "upload" {
 			return &appError{nil, "", http.StatusForbidden}
 		}
-		info = new(permInfo)
-		info.perm = perm
-		info.expireTime = time.Now().Unix() + permExpireTime
-		permCache.Store(fmt.Sprintf("%s:%s:%s", repoID, user, op), info)
+		info := &permInfo{
+			perm:       perm,
+			expireTime: time.Now().Unix() + permExpireTime,
+		}
+		permCache.Store(cacheKey, info)
 		return nil
 	}
 
 	return &appError{nil, "", http.StatusForbidden}
 }
 
-func validateToken(r *http.Request, repoID string, skipCache bool) (string, *appError) {
+func getAuthToken(r *http.Request) string {
 	token := r.Header.Get("Seafile-Repo-Token")
 	if token == "" {
 		token = utils.GetAuthorizationToken(r.Header)
-		if token == "" {
-			msg := "token is null"
-			return "", &appError{nil, msg, http.StatusBadRequest}
-		}
+	}
+	return token
+}
+
+func validateToken(r *http.Request, repoID string, skipCache bool) (string, *appError) {
+	token := getAuthToken(r)
+	if token == "" {
+		msg := "token is null"
+		return "", &appError{nil, msg, http.StatusBadRequest}
 	}
 
+	cacheKey := fmt.Sprintf("%s:%s", repoID, token)
+	now := time.Now().Unix()
 	if !skipCache {
-		if value, ok := tokenCache.Load(token); ok {
-			if info, ok := value.(*tokenInfo); ok {
+		if value, ok := tokenCache.Load(cacheKey); ok {
+			if info, ok := value.(*tokenInfo); ok && now < info.expireTime {
 				if info.repoID != repoID {
 					msg := "Invalid token"
 					return "", &appError{nil, msg, http.StatusForbidden}
 				}
 				return info.email, nil
 			}
+			tokenCache.Delete(cacheKey)
 		}
 	}
 
 	email, err := repomgr.GetEmailByToken(repoID, token)
 	if err != nil {
-		log.Errorf("Failed to get email by token %s: %v", token, err)
-		tokenCache.Delete(token)
+		log.Errorf("Failed to get email by token for repo %s: %v", repoID, err)
+		tokenCache.Delete(cacheKey)
 		return email, &appError{err, "", http.StatusInternalServerError}
 	}
 	if email == "" {
-		tokenCache.Delete(token)
+		tokenCache.Delete(cacheKey)
 		msg := fmt.Sprintf("Failed to get email by token %s", token)
 		return email, &appError{nil, msg, http.StatusForbidden}
 	}
 
-	info := new(tokenInfo)
-	info.email = email
-	info.expireTime = time.Now().Unix() + tokenExpireTime
-	info.repoID = repoID
-	tokenCache.Store(token, info)
+	info := &tokenInfo{
+		repoID:     repoID,
+		email:      email,
+		expireTime: time.Now().Unix() + tokenExpireTime,
+	}
+	tokenCache.Store(cacheKey, info)
 
 	return email, nil
 }
@@ -1541,7 +1601,7 @@ func calculateSendObjectList(ctx context.Context, repo *repomgr.Repo, serverHead
 	}
 	trees := []string{masterHead.RootID, remoteHeadRoot}
 
-	if err := diff.DiffTrees(trees, opt); err != nil {
+	if err := diff.DiffTrees(len(trees), trees, opt); err != nil {
 		if info.isTimeout {
 			return nil, ErrTimeout
 		}

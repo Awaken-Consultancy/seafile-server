@@ -463,7 +463,7 @@ func webWrite(ctx context.Context, route string, q writeRequest) (any, error) {
 		if perm, err := folderPerm(q.Repo, parent, q.User); err != nil || (move && perm != "rw") {
 			return nil, errUnsupported
 		}
-		// For a missing source the RPC fails silently and Seahub reports success.
+		// Seahub words the answer for a missing source.
 		if !objectID("seafile_get_file_id_by_path", q.Repo, q.Path) {
 			return nil, errUnsupported
 		}

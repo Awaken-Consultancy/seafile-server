@@ -59,10 +59,11 @@ not check or wake Seahub.
 
 ## Backup and restore
 
-backup.sh saves a running server from the Docker host:
+backup.sh saves a running server from the Docker host. On Linux run it as root,
+because the server's files belong to root:
 
 ```sh
-./backup.sh /opt/seafile-data /path/to/backup
+sudo ./backup.sh /opt/seafile-data /path/to/backup
 ```
 
 It dumps the three databases first, then copies the files. Do not run garbage

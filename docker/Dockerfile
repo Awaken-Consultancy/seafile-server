@@ -1,4 +1,4 @@
-# Official 13.0.32 image with this fork's seaf-server, seafserv-gc and Go fileserver swapped in,
+# Official 13.0.32 image with this fork's seaf-server, seafserv-gc, seaf-fsck and Go fileserver swapped in,
 # plus startup fixes (exit on failed start, missing FileHistory index).
 # Build from the repo root: docker build -f docker/Dockerfile -t seafile-mc:13.0.32-fork .
 ARG BASE=seafileltd/seafile-mc:13.0.32
@@ -30,6 +30,7 @@ COPY --from=c /out/fileserver ${BIN}/fileserver
 COPY --from=c /out/seahub-idle /opt/webapi/seahub-idle
 COPY --from=c /src/server/seaf-server ${BIN}/seaf-server
 COPY --from=c /src/server/gc/seafserv-gc ${BIN}/seafserv-gc
+COPY --from=c /src/server/gc/seaf-fsck ${BIN}/seaf-fsck
 COPY docker/scripts/ensure_indexes.py /scripts/ensure_indexes.py
 COPY docker/scripts/patch_image.py /tmp/patch_image.py
 RUN python3 /tmp/patch_image.py && bash -n /scripts/enterpoint.sh && rm /tmp/patch_image.py
