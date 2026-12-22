@@ -159,7 +159,8 @@ def snapshot():
 
 
 # Written by requests as such, or later by background jobs.
-BACKGROUND = {"django_session", "base_userlastlogin", "UserActivityStat", "GarbageRepos", "RepoSize", "RepoFileCount", "FileHistory", "UserTrafficStat"}
+BACKGROUND = {"django_session", "base_userlastlogin", "UserActivityStat", "GarbageRepos", "RepoSize", "RepoFileCount", "FileHistory", "UserTrafficStat",
+              "user_quota_usage", "org_quota_usage"}
 everything = []
 
 
