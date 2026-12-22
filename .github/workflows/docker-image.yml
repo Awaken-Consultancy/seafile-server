@@ -68,6 +68,11 @@ jobs:
           for name in 13.0.32-fork 13.0.32-webapi; do
             for tag in "$name" "$name-${GITHUB_SHA::7}"; do
               docker tag "seafile-mc:$name" "$IMAGE:$tag"
-              docker push "$IMAGE:$tag"
+              # GHCR sometimes answers "unknown blob"; layers already uploaded are kept.
+              for try in 1 2 3 4 5; do
+                docker push "$IMAGE:$tag" && break
+                [ "$try" -lt 5 ] || exit 1
+                sleep 30
+              done
             done
           done
