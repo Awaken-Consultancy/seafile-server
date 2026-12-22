@@ -21,7 +21,8 @@ type publicRequest struct {
 	Repo     string
 	Link     string // the shared path, without a trailing slash
 	Path     string // what the visitor asks for, relative to Link
-	Kind     string // page, list or file
+	Kind     string // page, list, file or thumbnail
+	Size     int    // requested thumbnail size
 	Token    string // view, download-link or upload-link
 	Siblings bool
 	IP       string
@@ -82,7 +83,7 @@ func webPublic(ctx context.Context, q publicRequest) (any, error) {
 		return nil, errUnsupported
 	}
 	folder, method := real, "seafile_get_dir_id_by_path"
-	if q.Kind == "file" {
+	if q.Kind == "file" || q.Kind == "thumbnail" {
 		folder, method = path.Dir(real), "seafile_get_file_id_by_path"
 	}
 	// Seahub checks the library root only; the folder check is stricter.
@@ -98,6 +99,14 @@ func webPublic(ctx context.Context, q publicRequest) (any, error) {
 	}
 	out := map[string]any{"name": repo["name"], "head": repo["head-cmmt-id"]}
 	switch q.Kind {
+	case "thumbnail":
+		if q.Token != "" || q.Siblings {
+			return nil, errUnsupported
+		}
+		if _, err := folderPerm(q.Repo, real, q.User); err != nil {
+			return nil, err
+		}
+		return thumbnail(ctx, repo, id, real, q.Size)
 	case "page":
 		quota, err := call("check_quota", q.Repo, 0)
 		if err != nil || quota != float64(0) {

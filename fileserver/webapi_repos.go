@@ -18,6 +18,9 @@ type repoRequest struct {
 	Name  string
 	Desc  string
 	Roles map[string]bool // Seahub's can_add_repo for each role
+	Web   bool            // no sync token
+	// Encrypts a library whose keys the server makes.
+	Password string
 	// Keys a client generated for its encrypted library.
 	EncVersion    int
 	Magic         *string
@@ -31,7 +34,7 @@ type repoRequest struct {
 func serveWebRepos(w http.ResponseWriter, r *http.Request) {
 	var q repoRequest
 	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&q) != nil ||
-		q.User == "" || strings.ContainsRune(q.User+q.Repo+q.Name+q.Desc, 0) ||
+		q.User == "" || strings.ContainsRune(q.User+q.Repo+q.Name+q.Desc+q.Password, 0) ||
 		(q.Repo != "" && (len(q.Repo) != 36 || strings.ToLower(q.Repo) != q.Repo || !utils.IsValidUUID(q.Repo))) {
 		w.WriteHeader(503)
 		return
@@ -81,7 +84,9 @@ func webRepos(ctx context.Context, route string, q repoRequest) (any, error) {
 			return nil, errWriteFailed
 		}
 		var id any
-		if q.Repo == "" {
+		if q.Password != "" {
+			id, err = call("seafile_create_repo", q.Name, q.Desc, q.User, q.Password, q.EncVersion, q.PwdHashAlgo, q.PwdHashParams)
+		} else if q.Repo == "" {
 			id, err = call("seafile_create_repo", q.Name, q.Desc, q.User, nil, 2, nil, nil)
 		} else {
 			id, err = call("seafile_create_enc_repo", q.Repo, q.Name, q.Desc, q.User, q.Magic, q.RandomKey, q.Salt,
@@ -91,7 +96,7 @@ func webRepos(ctx context.Context, route string, q repoRequest) (any, error) {
 		if err != nil || created == "" {
 			return nil, errWriteFailed
 		}
-		out, err := webWrite(ctx, "/w/repo", writeRequest{User: q.User, Repo: created, Path: "/", Sync: true})
+		out, err := webWrite(ctx, "/w/repo", writeRequest{User: q.User, Repo: created, Path: "/", Sync: !q.Web})
 		if err != nil {
 			return nil, errWriteFailed
 		}

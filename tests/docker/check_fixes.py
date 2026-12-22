@@ -163,7 +163,7 @@ def main():
     try:
         srv.start()
         # Native token login can succeed before the admin endpoints are ready.
-        wait_until("Seahub login page", lambda: srv.api("GET", "/accounts/login/", auth=False, raw=True),
+        wait_until("Seahub login page", lambda: srv.api("GET", "/accounts/login/", auth=False, raw=True, headers={"Accept-Language": "xx, en;q=0.5"}),
                    timeout=120, interval=1)
         checks = Checks(srv)
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",

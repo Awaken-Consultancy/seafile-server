@@ -191,6 +191,14 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 try:
     s.start()
     admin = login(s.email)
+    notices = "/api/v2.1/notifications/"
+    db(f"INSERT INTO notifications_usernotification (to_user,msg_type,detail,timestamp,seen) "
+       f"VALUES ('{s.email}','repo_share','{{}}',UTC_TIMESTAMP(),0)")
+    for method in ("PUT", "DELETE"):
+        assert call(method, notices, headers={CSRF: None})[0] == 403
+    assert db(f"SELECT COUNT(*) FROM notifications_usernotification WHERE to_user='{s.email}' AND seen=0") == "1"
+    assert call("PUT", notices)[:3] == (200, "hono", {"success": True})
+    assert db(f"SELECT COUNT(*) FROM notifications_usernotification WHERE to_user='{s.email}' AND seen=0") == "0"
     a, b, c = (s.api("POST", "/api2/repos/", urllib.parse.urlencode({"name": "twin"}).encode())["repo_id"] for _ in range(3))
     DIR, FILE = "/api2/repos/{}/dir/?p=", "/api/v2.1/repos/{}/file/?p="
     DELETE, MOVE, COPY = ("/api/v2.1/repos/%s-item/" % op for op in ("batch-delete", "sync-batch-move", "sync-batch-copy"))
@@ -412,6 +420,9 @@ try:
 
     # Gunicorn stopped: the writes work and the attacks still do not.
     stop()
+
+    assert call("DELETE", notices)[:3] == (200, "hono", {"success": True})
+    assert call("PUT", "/api/v2.1/all-notifications/")[:2] == (200, "hono")
 
     def listed():
         result = call("GET", f"/api/v2.1/repos/{a}/dir/?p=/&recursive=1")

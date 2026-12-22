@@ -50,10 +50,10 @@ fallback and wake Gunicorn on every check, so a green health check does
 not prove the webapi path is serving. An invalid SEAHUB_IDLE_SECONDS
 value falls back to running Gunicorn directly.
 
-This is still a staged migration. Browser login, 2FA, admin, protected
-public links, thumbnail generation, text and office viewers, editors, and most other
-web pages still need Django. Keep
-Seahub installed, including its startup and migration scripts.
+This is still a staged migration. 2FA, single sign-on, failed logins, admin,
+protected public links, office viewers, editors, department libraries and
+languages other than English still need Django. Keep Seahub installed,
+including its startup and migration scripts.
 
 ## Tradeoffs
 
@@ -89,8 +89,13 @@ files in unencrypted libraries. Logged-in browsers and api2 image requests
 can fetch cached JPEGs without waking Seahub. Go checks the active account,
 file permission and library encryption, then resolves the current file ID
 before opening the cache. Browser responses support If-Modified-Since.
-Cache misses, nonstandard cache settings, public links, sizes above 4096
-and previews larger than 1 MiB still go to Seahub.
+A missing image thumbnail is created by a short Python process that runs
+Seahub's own scaling code without Django (webapi/thumbnail.py,
+fileserver/webapi_thumbnail.go). Go starts it as nobody with time and memory
+limits, one image at a time, so a folder of large photos fills in slowly.
+PSD, HEIC, SVG and PDF thumbnails, images over Seahub's size limits,
+nonstandard cache settings, sizes above 4096 and previews larger than 1 MiB
+still go to Seahub.
 Requests exceeding 50,000 visited entries, 128 levels or 1,000 authors
 fall back to Seahub, as do changed device metadata, unsupported options
 and service failures.
@@ -156,7 +161,7 @@ fileserver/webapi_repos.go). Go repeats the role, name, key and ownership
 checks. Hono then writes the same activity and cleanup rows as Seahub in one
 transaction. If those rows cannot be written the answer is 500, as in Seahub,
 and the request is not repeated. If a delete outlasts 30 seconds its share
-rows can remain. Libraries with a server-side password, templates, automatic
+rows can remain. Library templates, automatic
 metadata, a custom repo_created_callback, and wiki or subfolder deletions stay
 on Seahub. Saving the encrypted library option in the web settings keeps
 encrypted creation on Seahub until that database row is removed.
@@ -175,7 +180,7 @@ rename and delete, batch delete, move and copy within one library, starring
 and library deletion. Hono repeats the CSRF check Django REST Framework
 applies, including Origin, Referer over HTTPS and CSRF_TRUSTED_ORIGINS. It
 never rejects a request itself: anything that fails or is unclear goes to
-Seahub. Cross-library and background batches, new Office, SeaDoc and
+Seahub. New Office, SeaDoc and
 Excalidraw files, and installations with custom ALLOWED_HOSTS or
 forwarded-host settings stay on Seahub.
 
@@ -196,7 +201,7 @@ target is checked before anything changes. Notifications and permission
 audit events match Seahub. Sync clients lose a share withdrawn this way at
 once. The image also patches Seahub so that library admin rights end with the
 share. Unshared admins used to keep some of them. Department libraries,
-custom permissions, public libraries and user search stay on Seahub.
+custom permissions and public libraries stay on Seahub.
 
 Anonymous visitors of plain links are served by webapi/public.ts and
 fileserver/webapi_public.go. A plain link has no password or user scope and
@@ -205,10 +210,48 @@ This covers folder pages, downloads, upload pages, and file pages for images,
 SVG, PDF, video, audio and types without a preview. The link, the web
 settings and the owner's account and permission are read again on every
 request. A visit is counted once: if the counter may have changed, a failure
-is a 500 and Seahub does not repeat it. Thumbnails, zip downloads, text and
-office previews, libraries with file tags and protected links still wake
+is a 500 and Seahub does not repeat it. Image thumbnails and zip downloads of
+plain links are native too. Text and office previews, libraries with file tags and protected links still wake
 Seahub. SHARE_LINK_LOGIN_REQUIRED, custom throttles and two-factor login keep
 all public links on Seahub.
+
+Browser sign-in and sign-out are native (webapi/login.ts, webapi/session.ts,
+webapi/accounts.ts). Seahub renders the stock pages once at startup. Hono
+only completes a correct password for a local account that has no failed
+attempts pending. It writes a normal Django session, the last login and the
+login log in one transaction. Seahub handles wrong passwords, CAPTCHA, account
+freezing, forced password changes, two-factor login, non-default roles and
+single sign-on.
+
+The activity feed, notifications, groups, user search, linked devices and the
+user's own profile are native as well (webapi/activities.ts, notifications.ts,
+groups.ts, accounts.ts, fileserver/webapi_groups.go). Group changes write the
+same notifications and audit rows as Seahub. If those rows cannot be saved the
+answer is 500 and Seahub does not repeat the change. Departments,
+organizations, LDAP or custom user search and contact email changes stay on
+Seahub.
+
+Default administrators can list, create, activate and delete system notices
+through the native API. Each request checks the active staff account and the
+default role's permission. Explicit admin roles still go to Seahub. Changing
+or removing the active notice clears Seahub's cached banner. Pages that need
+to render a banner still use Seahub.
+
+Opening and downloading files while logged in no longer wakes Seahub
+(webapi/files.ts, webapi/zip.ts, fileserver/webapi_files.go). This covers
+images, SVG, PDF, video, audio, text and Markdown pages, raw and history
+downloads, and zip downloads. The file server checks access again on every
+request. Text files over 4 MiB or not in UTF-8, office documents and encrypted
+libraries open through Seahub.
+
+Around a library, its details, tags, related users, trash and history are
+native (webapi/library.ts, webapi/trash.ts, fileserver/webapi_library.go).
+So are creating and unlocking password-protected libraries, moves and copies
+between unencrypted libraries with progress and cancel, and restoring files,
+folders, libraries and deleted libraries. Department libraries, transfers of
+encrypted libraries or SeaDoc files stay on Seahub. If an administrator
+changes a web setting, history limits, trash cleanup and creating encrypted
+libraries return to Seahub until it restarts.
 
 The file server refuses the direct address of a view-only file link, except
 for PDF, video and Markdown files, whose viewers load the file from there. A
@@ -256,6 +299,9 @@ python3 tests/docker/check_public_links.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_libraries.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_web.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_history.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_accounts.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_file_views.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_library_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_auth.py seafile-mc:13.0.32-webapi --idle
 python3 tests/docker/bench_memory.py seafile-mc:before
 python3 tests/docker/bench_memory.py seafile-mc:13.0.32-webapi --low-memory --webapi

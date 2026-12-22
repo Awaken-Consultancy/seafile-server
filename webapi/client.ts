@@ -2,7 +2,7 @@ import type { Context, Hono } from "hono";
 import type { SQL } from "bun";
 import { createHash } from "node:crypto";
 import { authorNames, rpc, type Settings } from "./native";
-import { fallback, form, isoTime, pyQuote, WriteFailed } from "./writes";
+import { fallback, form, isJson, isoTime, pyQuote, WriteFailed } from "./writes";
 
 // What a logged-in desktop client polls or asks at login, besides native.ts.
 
@@ -95,6 +95,39 @@ type Call = <T>(op: string, user: string, args: object) => Promise<T>;
 type Reply = (c: Context, body: unknown) => Response;
 
 export function clientWrites(app: Hono, sql: SQL, guard: Guard, call: Call, reply: Reply) {
+  for (const discussion of [false, true]) {
+    const route = "/api/v2.1/" + (discussion ? "sdoc-" : "") + "notification";
+    const table = discussion ? "sdoc_notification" : "notifications_usernotification";
+    const owner = discussion ? "username" : "to_user";
+    app.put(route + "/", async c => {
+      const { user } = await guard(c);
+      await rpc("ping", user);
+      const id = isJson(c) ? (await c.req.json().catch(fallback))?.notice_id : (await form(c, false))("notice_id");
+      if (!["string", "number"].includes(typeof id) || !/^[1-9]\d{0,14}$/.test(String(id))) return fallback();
+      // Let Seahub distinguish a missing notification from somebody else's.
+      const [row] = await sql`SELECT ${sql(owner)} AS recipient FROM ${sql(table)} WHERE id=${id}`;
+      if (row?.recipient !== user) return fallback();
+      await sql`UPDATE ${sql(table)} SET seen=1 WHERE id=${id} AND ${sql(owner)}=${user} AND seen=0`;
+      return reply(c, { success: true });
+    });
+    app.on(["PUT", "DELETE"], route + "s/", async c => {
+      const { user } = await guard(c);
+      await rpc("ping", user);
+      if (c.req.method === "DELETE") await sql`DELETE FROM ${sql(table)} WHERE ${sql(owner)}=${user}`;
+      else await sql`UPDATE ${sql(table)} SET seen=1 WHERE ${sql(owner)}=${user} AND seen=0`;
+      return reply(c, { success: true });
+    });
+  }
+  app.put("/api/v2.1/all-notifications/", async c => {
+    const { user } = await guard(c);
+    await rpc("ping", user);
+    await sql.begin(async tx => {
+      await tx`UPDATE notifications_usernotification SET seen=1 WHERE to_user=${user} AND seen=0`;
+      await tx`UPDATE sdoc_notification SET seen=1 WHERE username=${user} AND seen=0`;
+    });
+    return reply(c, { success: true });
+  });
+
   // A read in name only: each call creates new sync tokens.
   app.get("/api2/repo-tokens/", async c => {
     const { user } = await guard(c, false); // Token-only in Seahub.

@@ -22,7 +22,7 @@ class Server(BaseServer):
         super().start()
         wait_until(
             "Seahub login page",
-            lambda: self.api("GET", "/accounts/login/", auth=False, raw=True),
+            lambda: self.api("GET", "/accounts/login/", auth=False, raw=True, headers={"Accept-Language": "xx, en;q=0.5"}),
             timeout=120,
             interval=1,
         )

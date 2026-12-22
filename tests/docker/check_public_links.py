@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from native_server import Server, sh, teardown, wait_until  # noqa: E402
+from native_server import Server, png as make_png, sh, teardown, wait_until  # noqa: E402
 from check_fixes import multipart  # noqa: E402
 
 log = logging.getLogger("check_public_links")
@@ -192,7 +192,7 @@ try:
     upload(repo, [(n.replace("\\", "\\\\").replace('"', '\\"'), b"data " + n.encode()) for n in nasty], "/shared")
     upload(repo, [("b.PNG", b"b"), ("a.png", b"aa"), ("C.jpg", b"ccc"), ("clip.webm", b"v" * 5000), ("t.svg", b"<svg/>")],
            "/shared/sub <i>&'")
-    upload(repo, [("root.pdf", b"%PDF root"), ("root.png", b"png"), ("root.txt", b"text"), ("root.md", b"# md"),
+    upload(repo, [("root.pdf", b"%PDF root"), ("root.png", make_png(300, 53)), ("root.txt", b"text"), ("root.md", b"# md"),
                   ("root.docx", b"docx"), ("root.sdoc", b"{}")])
     upload(repo, [("secret.txt", b"secret")], "/private")
     names = {d["name"] for d in s.api("GET", f"/api2/repos/{repo}/dir/?p=/shared")}
@@ -279,6 +279,18 @@ try:
     assert urllib.request.urlopen(location, timeout=30).read() == b"data noext"
     single = {n: link(repo, "/" + n) for n in ("root.pdf", "root.png", "root.txt", "root.md", "root.docx", "root.sdoc")}
     odd = link(repo, "/shared/" + image)
+    before = counts()
+    image_url = f"/thumbnail/{root}/256/root.png"
+    rendered = visit(image_url, seahub=True)[3]
+    assert rendered.startswith(b"\xff\xd8")
+    for url in (image_url, f"/thumbnail/{single['root.png']}/256/ignored.png"):
+        got, ref = visit(url), visit(url, seahub=True)
+        assert got[:2] == (200, "hono") and got[3] == ref[3] == rendered, got[:2]
+        for key in ("Content-Type", "Last-Modified", "Cache-Control", "Vary"):
+            assert dict(got[2]).get(key) == dict(ref[2]).get(key), (key, got[2], ref[2])
+        assert visit(url, If_Modified_Since=dict(got[2])["Last-Modified"])[:2] == (304, "hono")
+    assert not counted(before)
+    assert visit(f"/thumbnail/{shared}/256/root.png")[3] != rendered
     for token in (single["root.pdf"], single["root.png"], odd):
         for suffix in ("", "?dl=1", "?raw=1", "?dl=0"):
             parity(f"/f/{token}/{suffix}", 302 if suffix in ("?dl=1", "?raw=1") else 200)
@@ -461,6 +473,7 @@ try:
     shell('kill -TERM "$(cat /opt/seafile/pids/seahub.pid)"')
     stopped = "pgrep -f seahub[.]wsgi >/dev/null || echo stopped"
     wait_until("Gunicorn stopped", lambda: shell(stopped, check=False) == "stopped", timeout=25, interval=1)
+    assert visit(image_url)[1::2] == ("hono", rendered)
     pdf, png = single["root.pdf"], single["root.png"]
     before = counts()
     for path, status in ((f"/d/{root}/", 200), (f"/api/v2.1/share-links/{root}/dirents/", 200), (f"/d/{shared}/", 200),
@@ -471,7 +484,7 @@ try:
         assert got[:2] == (status, "hono"), (path, got[:2])
         if status == 302:
             location = next(v for k, v in got[2] if k == "Location")
-            want = b"data noext" if "noext" in path else b"%PDF root" if pdf in path else b"png"
+            want = b"data noext" if "noext" in path else b"%PDF root" if pdf in path else make_png(300, 53)
             assert urllib.request.urlopen(location, timeout=30).read() == want, (path, location)
     seen = counted(before)
     assert seen == {root: 1, shared: 1, pdf: 2, png: 2, drop: 1}, seen

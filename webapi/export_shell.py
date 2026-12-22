@@ -132,6 +132,9 @@ def export_shell():
 
 def write_shell():
     from constance import config
+    from seahub.export_accounts import export_logout
+    from seahub.export_login import export_login
+    from seahub.export_session import export_session
     from seahub.onlyoffice.settings import ONLYOFFICE_DESKTOP_EDITOR_HTTP_USER_AGENT
     from seahub.utils import FILEEXT_TYPE_MAP
     from seahub.utils.file_types import IMAGE, PDF, VIDEO
@@ -184,11 +187,15 @@ def write_shell():
             and settings.THUMBNAIL_EXTENSION == "jpeg"
             and getattr(settings, "THUMBNAIL_CACHE_DAYS", 7) == 7
         ),
+        "thumbnailDefaultSize": settings.THUMBNAIL_DEFAULT_SIZE,
         "thumbnailImages": sorted(ext for ext, kind in FILEEXT_TYPE_MAP.items() if kind == IMAGE),
         "thumbnailExtensions": sorted(
             ext for ext, kind in FILEEXT_TYPE_MAP.items()
             if kind in (IMAGE, PDF) or (kind == VIDEO and video)
         ),
+        "session": export_session() if ready else None,
+        "login": export_login() if ready else None,
+        "logout": export_logout() if ready else None,
         "shell": {"false": render_shell(False), "true": render_shell(True)} if ready else None,
     }
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -42,7 +42,7 @@ route += route.replace("/api2/ping/", "/api2/server-info/").replace(
 # the read location: it also matches dir/ and passes GETs through.
 # Only an explicit handoff permits replay. A gateway error can follow a committed write.
 route += r"""
-    location ~ "^/(api2/((repos|default-repo|repo-tokens|shared-links|shared-upload-links)/|beshared-repos/[0-9a-f-]{36}/)|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/(shared_items/)?|file/(shared-link/)?)?|api/v2\.1/(starred-items/|shared-repos/([0-9a-f-]{36}/)?|shared-folders/|shareable-groups/|repo-folder-share-info/|(share|upload)-links/(clean-invalid/|[0-9a-f]+/)?|multi-share-links/(batch/)?|repos/([0-9a-f-]{36}/((dir|file)/|(share|upload)-links/([0-9a-f]+/)?)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
+    location ~ "^/(api2/((repos|default-repo|repo-tokens|shared-links|shared-upload-links)/|beshared-repos/[0-9a-f-]{36}/)|api2/repos/[0-9a-f-]{36}/((upload|update)(-blks)?-link/|download-info/|dir/(shared_items/)?|file/(shared-link/)?)?|api/v2\.1/((sdoc-)?notifications?/|all-notifications/|starred-items/|shared-repos/([0-9a-f-]{36}/)?|shared-folders/|shareable-groups/|repo-folder-share-info/|(share|upload)-links/(clean-invalid/|[0-9a-f]+/)?|multi-share-links/(batch/)?|repos/([0-9a-f-]{36}/((dir|file)/|(share|upload)-links/([0-9a-f]+/)?)?|batch-delete-item/|sync-batch-(move|copy)-item/)))$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         # A token or a cookie, never both. Hono checks the CSRF token of cookie writes.
@@ -59,8 +59,26 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
+# One library: its details, tags, trash and history, and transfers between libraries (library.ts, trash.ts).
 route += r"""
-    location ~ "^/(api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail|thumbnail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
+    location ~ "^/(api/v2\.1/(repos/([0-9a-f-]{36}/(dir/detail/|repo-tags/([0-9]+/)?|file-tags/([0-9]+/)?|tagged-files/[0-9]+/|related-users/|file/participants/|auto-delete/|custom-share-permissions/|file-uploaded-bytes/|set-password/|trash/(revert-dirents/)?|trash2/(search/)?|history/|commits/[0-9a-f]{40}/(dir|revert)/)|async-batch-(move|copy)-item/)?|related-files/|recent-added-files/|deleted-repos/|copy-move-task/|query-copy-move-progress/)|api2/repos/[0-9a-f-]{36}/(history-limit|(file|dir)/revert)/)$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+route += r"""
+    location ~ "^/(api/v2\.1/(activities|sys-user-notifications/unseen)|api2/(auth/ping|account/info|unseen_messages|groups|avatars/user/[^/]+/resized/[0-9]+)|api2/repos/[0-9a-f-]{36}/(dir|(dir|file)/metadata|file/detail|thumbnail)|api/v2\.1/repos/[0-9a-f-]{36}/(file/new_history|dir))/$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         client_max_body_size 0;
@@ -97,9 +115,39 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
+# Logout, groups, user lookup, devices and the own profile (accounts.ts, groups.ts).
+route += r"""
+    location ~ "^/(accounts/logout/|api2/(search-user|devices)/|api/v2\.1/(user|user-list|all-groups|search-group|admin/sys-notifications(/[0-9]+)?)/|api/v2\.1/groups/([0-9]+/((libraries|search-member|members|members/[^/]+)/)?)?)$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^(\|$|.+\|.)") { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8098;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
 # Logged-in web app pages (react_fake_view). Hono renders the exported shell.
 route += r"""
-    location ~ "^/thumbnail/[-0-9a-f]{36}/[0-9]+/.+" {
+    location = /accounts/login/ {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        if ($request_method !~ ^(GET|POST)$) { return 418; }
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8097;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+    location ~ "^/thumbnail/[-0-9a-f]{36}/(create/|[0-9]+/.+)$" {
         error_page 418 502 503 504 = @seahub;
         if ($request_method != GET) { return 418; }
         if ($http_cookie = "") { return 418; }
@@ -108,7 +156,7 @@ route += r"""
         proxy_set_header Content-Length "";
         proxy_set_header Host $http_host;
         proxy_connect_timeout 1s;
-        proxy_read_timeout 4s;
+        proxy_read_timeout 30s;
         proxy_pass http://127.0.0.1:8097;
         add_header Access-Control-Allow-Origin *;
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
@@ -133,7 +181,7 @@ route += r"""
 """
 # Visitors of plain share and upload links (public.ts). A lost response may follow a counted visit.
 route += r"""
-    location ~ "^/((f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload)|upload-links/[a-f0-9]+/upload)/)$" {
+    location ~ "^/(thumbnail/[a-f0-9]+/[0-9]+/.+|(f|d|u/d)/[a-f0-9]+/|d/[a-f0-9]+/files/|api/v2\.1/(share-links/[a-f0-9]+/(dirents|repo-tags|upload)|upload-links/[a-f0-9]+/upload)/)$" {
         error_page 418 = @seahub;
         proxy_next_upstream off;
         if ($request_method != GET) { return 418; }
@@ -150,6 +198,45 @@ route += r"""
         access_log /shared/seafile/logs/seahub.access.log seafileformat;
     }
 """
+# Files opened or downloaded in the web app (files.ts), and zip downloads (zip.ts).
+route += r"""
+    location ~ "^/(lib/[-0-9a-f]{36}/file/.+|repo/[-0-9a-f]{36}/(raw/.+|[0-9a-f]{40}/download/))$" {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        if ($request_method != GET) { return 418; }
+        if ($http_cookie = "") { return 418; }
+        proxy_intercept_errors on;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:8091;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+"""
+for path, port in (('~ "^/api/v2\\.1/repos/[-0-9a-f]{36}/zip-task/$"', 8098), ("= /api/v2.1/share-link-zip-task/", 8094)):
+    route += """
+    location %s {
+        error_page 418 = @seahub;
+        proxy_next_upstream off;
+        if ($request_method !~ ^(GET|POST)$) { return 418; }
+        # A token or a cookie, never both.
+        set $credentials "$http_authorization|$http_cookie";
+        if ($credentials ~ "^.+\\|.") { return 418; }
+        client_max_body_size 0;
+        proxy_intercept_errors on;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 60s;
+        proxy_pass http://127.0.0.1:%d;
+        add_header Access-Control-Allow-Origin *;
+        access_log /shared/seafile/logs/seahub.access.log seafileformat;
+    }
+""" % (path, port)
 conf.write_text(source[:start] + route + fallback + "\n\n" + source[start:])
 
 history = Path(
@@ -206,6 +293,15 @@ except Exception:
     pathlib.Path("/run/seafile-public/public.json").unlink(missing_ok=True)
     logging.getLogger(__name__).exception("Public link pages unavailable, using Seahub")
 """)
+    out.write("""
+try:
+    from seahub.export_files import export_files
+    export_files()
+except Exception:
+    import logging, pathlib
+    pathlib.Path("/run/seafile-public/files.json").unlink(missing_ok=True)
+    logging.getLogger(__name__).exception("File pages unavailable, using Seahub")
+""")
 
 # Create the directory before seafile.sh starts the Go fileserver. Only
 # the file server can create the socket, and only webapi can connect.
@@ -224,7 +320,7 @@ start_script.write_text(
              grp.getgrnam('webapi').gr_gid)
     os.chmod(native_dir, 0o2750)
     # A restarted container keeps /run: drop the exports until Seahub writes the current settings.
-    for stale in ('settings.json', 'web.json', 'public.json'):
+    for stale in ('settings.json', 'web.json', 'public.json', 'files.json'):
         if os.path.exists('/run/seafile-public/' + stale):
             os.remove('/run/seafile-public/' + stale)
 """

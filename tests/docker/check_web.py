@@ -58,6 +58,19 @@ def login(email, password):
     return f"sessionid={cookies['sessionid']}; sfcsrftoken={cookies['sfcsrftoken']}", cookies["sfcsrftoken"]
 
 
+def submit(email, password, csrf, origin=None, remember=False, ip="192.0.2.75", field=None, query=""):
+    data = urllib.parse.urlencode({"login": email, "password": password, "next": "/libraries/",
+                                   "csrfmiddlewaretoken": field or csrf, "remember_me": "on" if remember else ""}).encode()
+    headers = {"Cookie": "sfcsrftoken=" + csrf, "Origin": origin or s.url, "X-Forwarded-For": ip}
+    req = urllib.request.Request(s.url + "/accounts/login/" + query, data, headers)
+    try:
+        response = urllib.request.build_opener(NoRedirect).open(req, timeout=60)
+    except urllib.error.HTTPError as err:
+        response = err
+    response.read()
+    return response.status, response.headers.get("X-Seafile-Backend"), response.headers
+
+
 def get(path, cookie, extra=None, timings=None):
     """Return (status, backend, headers, body) without following redirects."""
     headers = {"Cookie": cookie, "User-Agent": DESKTOP, "Accept-Language": "en-US,en;q=0.9", **(extra or {})}
@@ -118,6 +131,41 @@ def asleep():
 
 try:
     s.start()
+    login_url = "/accounts/login/"
+    for path, agent in ((login_url, DESKTOP), (login_url + "?next=/libraries/", PHONE)):
+        got = get(path, "", {"User-Agent": agent})
+        want = get(path, "", {**REFERENCE, "User-Agent": agent})
+        assert got[:2] == (200, "hono") and want[:2] == (200, None), (got[:2], want[:2])
+        pattern = rb'name="csrfmiddlewaretoken" value="([A-Za-z0-9]{64})"'
+        token = re.search(pattern, got[3])[1].decode()
+        secret = re.search(r"sfcsrftoken=([A-Za-z0-9]{32})", got[2]["Set-Cookie"])[1]
+        assert unmask(token) == secret
+        assert re.sub(pattern, b"", got[3]) == re.sub(pattern, b"", want[3])
+        assert get(path, "sfcsrftoken=" + secret)[1] == "hono"
+        for key in ("Content-Type", "Content-Language", "Cache-Control"):
+            assert got[2].get(key) == want[2].get(key), (key, got[2].get(key), want[2].get(key))
+    not_hono(login_url + "?next=//example.invalid/", "")
+    ip = "192.0.2.53"
+    sh("docker", "exec", s.name + "-redis", "redis-cli", "SETEX", ":1:UserLoginAttempt_" + ip, "60", "99")
+    challenge = get(login_url, "", {"X-Forwarded-For": ip})
+    assert challenge[1] != "hono" and b'name="captcha_1"' in challenge[3]
+    log.info("anonymous login page and CAPTCHA fallback match")
+
+    assert submit(s.email, s.password, secret, origin="https://other.invalid")[:2] == (403, None)
+    assert submit(s.email, s.password, secret, field="!" * 32)[:2] == (403, None)
+    assert submit(s.email, s.password, secret, ip=ip)[:2] == (200, None)
+    assert submit(s.email, "incorrect", secret)[:2] == (200, None)
+    assert submit(s.email, s.password, secret)[:2] == (302, None)  # pending attempts cleared by Seahub
+    before = int(db(f"SELECT COUNT(*) FROM sysadmin_extra_userloginlog WHERE username='{s.email}' AND login_success=1"))
+    status, backend, head = submit(s.email, s.password, secret, remember=True, field=token)
+    assert (status, backend) == (302, "hono"), (status, backend)
+    assert head["Location"].endswith("/libraries/") and "Max-Age=604800" in head["Set-Cookie"]
+    assert "HttpOnly" in head["Set-Cookie"] and "SameSite=Lax" in head["Set-Cookie"]
+    remembered = head["Set-Cookie"].split(";")[0] + "; sfcsrftoken=" + secret
+    assert int(db(f"SELECT COUNT(*) FROM sysadmin_extra_userloginlog WHERE username='{s.email}' AND login_success=1")) == before + 1
+    assert db(f"SELECT COUNT(*) FROM base_userlastlogin WHERE username='{s.email}'") == "1"
+    json_parity("/api2/account/info/", remembered)
+    log.info("Django accepted the native remembered session, CSRF, counters and audit checks passed")
     admin, secret = login(s.email, s.password)
     repo = s.api("POST", "/api2/repos/", b"name=Docs")["repo_id"]
     s.upload(repo, "notes.txt", b"hello\n")
@@ -148,10 +196,9 @@ try:
     listing = json_parity(previews, admin)["dirent_list"]
     photo = next(e for e in listing if e["name"] == "a + b.PNG")
     assert "encoded_thumbnail_src" not in photo
-    # A cache miss must reach Seahub to render the image.
     thumb = f"/thumbnail/{repo}/256/a%20%2B%20b.PNG"
     status, backend, _, generated = get(thumb, admin)
-    assert status == 200 and backend != "hono" and generated.startswith(b"\xff\xd8")
+    assert status == 200 and backend == "hono" and generated.startswith(b"\xff\xd8")
     ref = get(thumb, admin, REFERENCE)
     assert ref[1] != "hono" and ref[3] == generated
     modified = ref[2]["Last-Modified"]
@@ -173,6 +220,22 @@ try:
     revoked = get(thumb, reader)
     assert revoked[1] != "hono" and revoked[3] != generated
     log.info("cached thumbnail bytes, revocation and conditional responses match")
+    ajax = {"X-Requested-With": "XMLHttpRequest"}
+    create = f"/thumbnail/{repo}/create/?path=%2Fa+%2B+b.PNG"
+    for suffix in ("", "&size=256", "&size=0256"):
+        got = get(create + suffix, admin, ajax)
+        want = get(create + suffix, admin, {**REFERENCE, **ajax})
+        assert got[:2] == (200, "hono") and want[1] != "hono" and got[3] == want[3], (got[:2], got[3], want[3])
+        for key in ("Content-Type", "Vary", "Content-Language"):
+            assert got[2].get(key) == want[2].get(key), (key, got[2].get(key), want[2].get(key))
+    assert not_hono(create, admin) == 404
+    assert not_hono(create, "", ajax) == 401
+    assert not_hono(create, reader, ajax) == 403
+    assert not_hono(create + "&size=x", admin, ajax) == 400
+    miss = get(create + "&size=128", admin, ajax)
+    assert miss[:2] == (200, "hono"), miss[:2]
+    assert get(create + "&size=128", admin, ajax)[1::2] == ("hono", miss[3])
+
     cached = json_parity(previews + "&thumbnail_size=0256", admin)["dirent_list"]
     assert [e["encoded_thumbnail_src"] for e in cached if "encoded_thumbnail_src" in e] == [
         f"thumbnail/{repo}/256/a%20%2B%20b.PNG"]
@@ -196,6 +259,12 @@ try:
     assert get(previews + "&thumbnail_size=256", admin)[1] == "hono"
     hit = get(thumb, admin)
     assert hit[:2] == (200, "hono") and hit[3] == generated
+    assert get("/accounts/login/", "")[:2] == (200, "hono")
+    assert get(create, admin, ajax)[:2] == (200, "hono")
+    status, backend, head = submit(other, password, secret, query="?next=%2Flibraries%2F")
+    assert (status, backend) == (302, "hono") and "Max-Age=86400" in head["Set-Cookie"], (status, backend)
+    fresh = head["Set-Cookie"].split(";")[0] + "; sfcsrftoken=" + secret
+    assert get("/api2/account/info/", fresh)[1] == "hono"
     samples = {"hono": [], "seahub": []}
     for i in range(20):
         assert get("/libraries/", admin, timings=samples["hono"])[1] == "hono"

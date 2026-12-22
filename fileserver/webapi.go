@@ -86,6 +86,9 @@ func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 	case "/public", "/public-audit":
 		servePublic(w, r)
 		return
+	case "/file-token", "/file-page", "/file-opened", "/zip", "/public-zip":
+		serveWebFiles(w, r)
+		return
 	case "/w/repo-tokens":
 		webRepoTokens(w, r)
 		return
@@ -97,6 +100,12 @@ func serveWebAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/w/share":
 		serveWebShares(w, r)
+		return
+	case "/w/group":
+		serveWebGroups(w, r)
+		return
+	case "/w/library":
+		serveWebLibrary(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/w/") {
@@ -191,7 +200,7 @@ func webRead(ctx context.Context, route string, q webRequest) (any, error) {
 		}
 		return map[string]string{"id": id}, nil
 	case "/thumbnail":
-		return webThumbnail(q)
+		return webThumbnail(ctx, q)
 	case "/tree":
 		return webTree(ctx, q)
 	case "/history":
@@ -248,7 +257,7 @@ func webLibraries(section string, raw, role any) ([]map[string]any, error) {
 		}
 		entry := map[string]any{}
 		for _, k := range []string{"id", "name", "version", "last-modify", "last-modifier", "size", "head-cmmt-id", "encrypted", "enc-version", "salt",
-			"user", "permission", "share-type", "group-id", "group-name", "is-virtual", "origin-repo-id"} {
+			"user", "permission", "share-type", "group-id", "group-name", "is-virtual", "origin-repo-id", "status"} {
 			entry[k] = repo[k]
 		}
 		out = append(out, entry)
@@ -412,7 +421,7 @@ func webFileDetail(q webRequest, id string, perm any) (any, error) {
 
 // Only resolve a cache key from the current, authorized file. The web process
 // cannot request a thumbnail by object ID or choose a filesystem location.
-func webThumbnail(q webRequest) (any, error) {
+func webThumbnail(ctx context.Context, q webRequest) (any, error) {
 	if !utils.IsValidUUID(q.Repo) || q.Size < 1 || q.Size > 4096 ||
 		!strings.HasPrefix(q.Path, "/") || path.Clean(q.Path) != q.Path || strings.ContainsRune(q.Path, 0) {
 		return nil, errUnsupported
@@ -427,10 +436,18 @@ func webThumbnail(q webRequest) (any, error) {
 	}
 	raw, err = rpcclient.Call("seafile_get_file_id_by_path", q.Repo, q.Path)
 	id, ok := raw.(string)
-	if err != nil || !ok || !utils.IsObjectIDValid(id) {
+	if err != nil || !ok {
 		return nil, errUnsupported
 	}
-	f, err := os.OpenInRoot("/opt/seafile/seahub-data/thumbnail", strconv.Itoa(q.Size)+"/"+id)
+	return thumbnail(ctx, repo, id, q.Path, q.Size)
+}
+
+// Callers resolve id from a permitted file, never from a request parameter.
+func cachedThumbnail(id string, size int) (any, error) {
+	if !utils.IsObjectIDValid(id) || size < 1 || size > 4096 {
+		return nil, errUnsupported
+	}
+	f, err := os.OpenInRoot("/opt/seafile/seahub-data/thumbnail", strconv.Itoa(size)+"/"+id)
 	if err != nil {
 		return nil, errUnsupported
 	}

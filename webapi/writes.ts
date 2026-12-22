@@ -2,9 +2,14 @@ import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { clientWrites } from "./client";
 import { rpc, touchDevice, tokenUser, authorNames, relativeTime, fileSize, renderListing, wantsJson } from "./native";
+import { accountsRoutes } from "./accounts";
+import { groupsRoutes } from "./groups";
 import { linkRoutes } from "./links";
 import { reposRoutes } from "./repos";
 import { sharesRoutes } from "./shares";
+import { zipRoutes } from "./zip";
+import { libraryRoutes } from "./library";
+import { trashRoutes } from "./trash";
 import { csrfAllows, readWeb, sameConstance, sessionUser, type Web } from "./web";
 
 // Transfer links and simple writes, with a token or a web session. Go repeats every
@@ -41,7 +46,7 @@ export function isoTime(t: number) {
 }
 
 // Django builds absolute URLs from Host and Gunicorn's trusted proxy headers.
-function absolute(c: Context, path: string) {
+export function absolute(c: Context, path: string) {
   const host = c.req.header("Host");
   const proto = c.req.header("X-Forwarded-Proto");
   if (!host || c.req.header("X-Forwarded-Ssl") || c.req.header("X-Forwarded-Protocol") ||
@@ -61,7 +66,7 @@ export const isJson = (c: Context) => /^application\/json\s*(;|$)/i.test(c.req.h
 export async function form(c: Context, json: boolean) {
   const type = c.req.header("Content-Type") ?? "";
   let data: Record<string, unknown>;
-  if (json && isJson(c)) data = await c.req.json();
+  if (json && isJson(c)) data = await c.req.json().catch(fallback);
   else if (type.startsWith("application/x-www-form-urlencoded") || type.startsWith("multipart/form-data")) {
     data = await c.req.parseBody({ all: true });
   } else return fallback();
@@ -163,6 +168,7 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
       signal: AbortSignal.timeout(30000),
     }).catch(fail);
     if (response.status === 503) fallback();
+    if (!response.ok) console.warn("file server call failed", op, response.status);
     return response.ok ? response.json().catch(fail) as Promise<T> : fail();
   }
 
@@ -370,7 +376,7 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
     const { user } = await guard(c);
     query(c, []);
     if (!isJson(c)) fallback();
-    const data = await c.req.json();
+    const data = await c.req.json().catch(fallback);
     const [repo, dir, names, dst] = op === "delete" ? [data?.repo_id, data?.parent_dir, data?.dirents, "/"] :
       [data?.src_repo_id, data?.src_parent_dir, data?.src_dirents, data?.dst_parent_dir];
     if (![repo, dir, dst].every(v => typeof v === "string" && v) || (op !== "delete" && data.dst_repo_id !== repo) ||
@@ -403,7 +409,12 @@ export function writesApp(sql: SQL, next: { fetch: (r: Request) => Response | Pr
   reposRoutes(app, sql, { guard, reply, call });
   linkRoutes(app, sql, { guard, reply });
   sharesRoutes(app, sql, { guard, reply, call });
+  zipRoutes(app, { guard, reply });
   clientWrites(app, sql, guard, call, reply);
+  accountsRoutes(app, sql, { guard, reply, call });
+  groupsRoutes(app, sql, { guard, reply, call });
+  libraryRoutes(app, sql, { guard, reply, call });
+  trashRoutes(app, sql, { guard, reply, call });
   app.get("*", c => next.fetch(c.req.raw));
   app.all("*", fallback);
   app.onError((err, c) => {

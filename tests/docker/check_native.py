@@ -313,7 +313,7 @@ try:
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             pages = list(
                 pool.map(
-                    lambda _: s.api("GET", "/accounts/login/", auth=False, raw=True),
+                    lambda _: s.api("GET", "/accounts/login/", auth=False, raw=True, headers={"Accept-Language": "xx, en;q=0.5"}),
                     range(4),
                 )
             )

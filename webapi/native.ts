@@ -1,3 +1,5 @@
+import { notificationRead } from "./notifications";
+import { activityRead } from "./activities";
 import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { readHistory } from "./history";
@@ -8,6 +10,7 @@ import { isIPv4, isIPv6 } from "node:net";
 
 export type Settings = {
   nativeReads: boolean;
+  libraries?: { activities?: boolean };
   previewMax: number;
   textExtensions: string[];
   textKey: string;
@@ -22,12 +25,12 @@ export type Settings = {
   imageExtensions: string[];
 };
 
-export async function rpc<T>(operation: string, user: string, args: object = {}): Promise<T> {
+export async function rpc<T>(operation: string, user: string, args: object = {}, timeout = 1500): Promise<T> {
   const response = await fetch("http://localhost/" + operation, {
     unix: "/run/seafile-native/rpc.sock",
     method: "POST",
     body: JSON.stringify({ user, ...args }),
-    signal: AbortSignal.timeout(1500),
+    signal: AbortSignal.timeout(timeout),
   });
   if (!response.ok) return fallback();
   return response.json() as Promise<T>;
@@ -402,7 +405,8 @@ export function nativeApp(sql: SQL) {
       if (params.size !== 2 || !path?.startsWith("/") || !size || !/^[1-9]\d{0,3}$/.test(size) ||
           !config?.cachedThumbnails || !ext || !config.thumbnailImages?.includes(ext))
         return fallback();
-      const { data } = await rpc<{ data: string }>("thumbnail", user, { repo: preview[1], path, size: Number(size) });
+      const { data } = await rpc<{ data: string }>("thumbnail", user, { repo: preview[1], path, size: Number(size) },
+        3500); // shortcut: nginx waits 4 s here, so Seahub creates slow ones; give this path its own location if that is common.
       result = Buffer.from(data, "base64");
     } else if (url.pathname === "/api2/auth/ping/") {
       if (web) return fallback(); // AuthPing is token-only.
@@ -436,9 +440,20 @@ export function nativeApp(sql: SQL) {
         params.delete("with_thumbnail");
         params.delete("thumbnail_size");
       }
+      // with_parents: also every folder above, folders before files.
+      const parents = params.get("with_parents");
+      if (parents !== null && (url.pathname.startsWith("/api2/") || !["true", "false"].includes(parents) || params.get("recursive") === "1")) return fallback();
+      params.delete("with_parents");
+      const names = parents === "true" ? (params.get("p") ?? "").split("/").filter(Boolean) : [];
+      const above = names.map((_, i) => "/" + names.slice(0, i).join("/"));
       const previews = thumbnails === "true" && params.get("recursive") !== "1";
       const tree = await directory(sql, user, repo, params, url.pathname.startsWith("/api2/"), previews);
-      if (!tree) return fallback();
+      if (!tree || above.length > 50) return fallback();
+      const upper = [];
+      for (const p of above) {
+        upper.push(...((await directory(sql, user, repo, new URLSearchParams({ p, t: params.get("t") ?? "" }), false)) ?? fallback()).entries);
+      }
+      if (above.length) tree.entries = [...upper, ...tree.entries].sort((a, b) => Number(a.type === "file") - Number(b.type === "file"));
       if (previews) {
         if (typeof tree.encrypted !== "boolean" || !/^\d{1,9}$/.test(size)) return fallback();
         if (!tree.encrypted) {
@@ -455,6 +470,10 @@ export function nativeApp(sql: SQL) {
         result = params.get("recursive") === "1" ? { dirent_list: tree.entries } :
           { user_perm: tree.permission, dir_id: tree.oid, dirent_list: tree.entries };
       }
+    } else if (url.pathname === "/api/v2.1/activities/") {
+      result = await activityRead(sql, user, params, settings);
+    } else if (/^\/api\/v2\.1\/(?:notifications|sdoc-notifications|all-notifications|sys-user-notifications\/unseen)\/$/.test(url.pathname)) {
+      result = await notificationRead(sql, user, url.pathname, params, settings);
     } else if (!url.pathname.includes("/repos/")) {
       result = await clientRead(sql, user, url.pathname, params, settings, !!web);
     } else {

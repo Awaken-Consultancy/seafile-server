@@ -76,7 +76,7 @@ export function sharesRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helper
   // Form or JSON, where the web app sends a group id as a number.
   async function body(c: Context) {
     if (!isJson(c)) return form(c, false);
-    const data = await c.req.json();
+    const data = await c.req.json().catch(fallback);
     if (!data || Object.values(data).some(v => typeof v !== "string" && !Number.isSafeInteger(v))) fallback();
     return (key: string) => data[key] === undefined ? undefined : String(data[key]);
   }

@@ -200,7 +200,7 @@ try:
     create({"name": "Of Alice"}, token=alice[0])
     locked = create({"name": "Locked", "desc": "", "repo_id": uuid, **KEYS})
     create({"name": "Hashed ü", "repo_id": uuid, **HASHED})
-    assert call("POST", REPOS, {"name": "Server side", "passwd": s.password})[:2] == (200, "seahub")
+    assert call("POST", REPOS, {"name": "Server side", "passwd": s.password})[:2] == (200, "hono")
     create({"name": "Template", "library_template": "none"}, backend="seahub")
 
     # Denied or invalid.
@@ -226,7 +226,7 @@ try:
     assert call("POST", REPOS, {"name": "x", "repo_id": str(uuid.uuid4()), **KEYS})[:2] == (200, "seahub")
     db("DELETE FROM constance_config WHERE constance_key LIKE '%ENABLE_ENCRYPTED_LIBRARY'")
     assert call("POST", REPOS, {"name": "German"}, headers={"Accept-Language": "de"})[:2] == (200, "seahub")
-    assert call("POST", REPOS + "?from=web", {"name": "Web"})[:2] == (200, "seahub")
+    assert call("POST", REPOS + "?from=web", {"name": "Web"})[:2] == (200, "hono")
     log.info("creation matches Seahub")
 
     # Default library.

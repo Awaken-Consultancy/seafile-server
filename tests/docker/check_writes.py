@@ -90,7 +90,16 @@ def twin(method, template, form=None, expect=None, label=None):
     assert hono[1] == "hono" and ref[1] == "seahub", (template, hono, ref)
     if isinstance(ref[4], list):  # Listing ids hash mtimes, which the twins do not share.
         assert re.fullmatch("[0-9a-f]{40}", hono[3]), hono
-        hono, ref = (x[:3] + (None,) + x[4:] for x in (hono, ref))
+        def listing(response):
+            entries = []
+            for entry in response[4]:
+                if entry["type"] == "dir":
+                    assert re.fullmatch("[0-9a-f]{40}", entry["id"]), entry
+                    if entry["id"] != "0" * 40:
+                        entry = dict(entry, id="DIR")
+                entries.append(entry)
+            return response[:3] + (None, entries)
+        hono, ref = listing(hono), listing(ref)
     got, want = [re.sub(r'(mtime|_tag_id)": \d+', r'\1": 0', norm(
         x[:1] + x[2:], (a, "REPO"), (b, "REPO"), (other[a], "OTHER"), (other[b], "OTHER"))) for x in (hono, ref)]
     assert got == want, (template, got, want)

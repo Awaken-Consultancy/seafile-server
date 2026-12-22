@@ -5,6 +5,7 @@ import { avatar } from "./client";
 import { authorNames, codePointCompare, folderTags, rpc, type Settings } from "./native";
 import { cookies, englishOnly, escapejs, maskCsrf, newCsrf, readWeb, sameConstance, setCsrf, viewport, type Web } from "./web";
 import { Fallback, fallback, isoTime, pyQuote, query, WriteFailed } from "./writes";
+import { publicZipRoutes } from "./zip";
 
 // Anonymous visitors of plain links: no password, user scope or login. Go repeats Seahub's
 // library checks as the link's owner. Everything else returns 418, so Seahub answers.
@@ -80,7 +81,7 @@ export function publicApp(sql: SQL) {
   type Visitor = Awaited<ReturnType<typeof visitor>>;
 
   // Read on every request: a deleted, expired or newly protected link must stop working at once.
-  async function link(token: string, type: "d" | "f" | "u") {
+  async function link(token: string, type: "d" | "f" | "u" | "thumbnail") {
     const rows: Link[] = type === "u" ? await sql`
         SELECT username, repo_id, path, 'u' AS s_type, '' AS permission FROM share_uploadlinkshare
         WHERE token=${token} AND password IS NULL AND (expire_date IS NULL OR expire_date >= UTC_TIMESTAMP(6))
@@ -89,7 +90,9 @@ export function publicApp(sql: SQL) {
         WHERE token=${token} AND password IS NULL AND (expire_date IS NULL OR expire_date >= UTC_TIMESTAMP(6))
           AND user_scope='all_users' AND permission IN ('view_download', 'view_only', 'view_download_upload')
           AND NOT EXISTS (SELECT 1 FROM share_uploadlinkshare WHERE token=${token})`;
-    if (rows.length !== 1 || rows[0].s_type !== type) return fallback();
+    if (rows.length !== 1) return fallback();
+    const kind = rows[0].s_type;
+    if (type === "thumbnail" ? kind !== "d" && kind !== "f" : kind !== type) return fallback();
     return rows[0];
   }
 
@@ -134,7 +137,7 @@ export function publicApp(sql: SQL) {
 
   function reply(c: Context, body: unknown) {
     c.header("Vary", "Accept-Language, Cookie");
-    c.header("Allow", "GET, HEAD, OPTIONS");
+    if (!c.res.headers.has("Allow")) c.header("Allow", "GET, HEAD, OPTIONS");
     c.header("Content-Language", "en");
     return c.json(body);
   }
@@ -152,6 +155,33 @@ export function publicApp(sql: SQL) {
     // Allow slow requests to finish before Bun closes the connection.
     c.env.timeout(c.req.raw, 60);
     await next();
+  });
+
+  // share_link_thumbnail_get never counts a visit or mints a download token.
+  app.get("/thumbnail/*", async c => {
+    const { web } = await visitor(c);
+    if (!web.cachedThumbnails || c.req.method !== "GET" ||
+        ["Range", "If-Range", "If-Match", "If-None-Match", "If-Unmodified-Since"]
+          .some(h => c.req.header(h) !== undefined)) return fallback();
+    const match = /^\/thumbnail\/([a-f0-9]+)\/([1-9]\d{0,3})\/([^/].*)$/.exec(new URL(c.req.url).pathname);
+    // Seahub resolves 36-character strings as library IDs before matching tokens.
+    if (!match || match[1].length === 36) return fallback();
+    const [, token, size, raw] = match;
+    let file: string;
+    try { file = decodeURIComponent(raw); } catch { return fallback(); }
+    const since = c.req.header("If-Modified-Since");
+    if (since && new Date(since).toUTCString() !== since) return fallback();
+    const share = await link(token, "thumbnail");
+    // For a file link Seahub ignores the trailing path and always reads that file.
+    const { data, mtime } = await rpc<{ data: string; mtime: number }>("public", share.username, {
+      repo: share.repo_id, link: "/" + strip(share.path), path: share.s_type === "d" ? "/" + file : "/",
+      kind: "thumbnail", size: Number(size),
+    }, 25_000);
+    c.header("Vary", "Accept-Language, Cookie");
+    c.header("Content-Language", "en");
+    if (mtime) c.header("Last-Modified", new Date(mtime * 1000).toUTCString()); // none for a new thumbnail
+    if (since && mtime && Date.parse(since) >= mtime * 1000) return c.body(null, 304);
+    return c.body(Buffer.from(data, "base64"), 200, { "Content-Type": "image/jpeg" });
   });
 
   // view_shared_dir
@@ -312,7 +342,9 @@ export function publicApp(sql: SQL) {
     return c.json({ User: share.username, Repo: share.repo_id, Path: "/" + strip(share.path) });
   });
 
+  publicZipRoutes(app, { api, link, reply });
   app.all("*", fallback);
+  app.notFound(fallback); // "*" does not match a name with a line separator, U+2028.
   app.onError((err, c) => {
     // Never the message: it can hold a path.
     if (err instanceof Fallback) return new Response(null, { status: 418 });

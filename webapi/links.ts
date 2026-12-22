@@ -107,7 +107,7 @@ export function expiry(days: unknown, time: unknown, limits: Limits, now = Date.
 
 async function fields(c: Context) {
   if (!isJson(c)) return form(c, false) as Promise<(key: string) => unknown>;
-  const data = await c.req.json();
+  const data = await c.req.json().catch(fallback);
   if (!data || typeof data !== "object" || Array.isArray(data)) return fallback();
   return (key: string): unknown => Object.hasOwn(data, key) ? data[key] : undefined;
 }

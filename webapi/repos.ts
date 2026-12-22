@@ -8,10 +8,11 @@ import { REPO, WriteFailed, downloadInfo, english, fallback, form, query, type R
 type Settings = {
   checkOverrides: boolean; encryptedLibraries: boolean; encryptedKey: string; libraryVersion: number;
   libraries?: { create: boolean; delete: boolean; createRoles: Record<string, boolean> };
+  library?: { resetPasswords: boolean }; hashAlgorithm: string; hashParams: string | null;
 };
 export type Helpers = {
   guard: (c: Context, sessions?: boolean) => Promise<{ user: string; settings: unknown }>;
-  reply: (c: Context, body: unknown) => Response;
+  reply: (c: Context, body: unknown, status?: number) => Response;
   call: <T>(op: string, user: string, args: object) => Promise<T>;
 };
 
@@ -22,11 +23,14 @@ export function pyJson(s: string) {
 
 // seafevents save_user_activity. A new library has no other users yet, and a
 // deleted one has lost its shares before Seahub looks for them.
-async function activity(tx: SQL, op: "create" | "delete", user: string, repo: string, name: string) {
+export async function activity(tx: SQL, op: string, user: string, repo: string, name: string, users = [user], days?: number) {
   const now = new Date().toISOString().slice(0, 23).replace("T", " ");
   await tx`INSERT INTO Activity (op_type, op_user, obj_type, timestamp, repo_id, path, detail)
-    VALUES (${op}, ${user}, 'repo', ${now}, ${repo}, '/', ${`{"repo_name": ${pyJson(name)}}`})`;
-  await tx`INSERT INTO UserActivity (username, activity_id, timestamp) VALUES (${user}, LAST_INSERT_ID(), ${now})`;
+    VALUES (${op}, ${user}, 'repo', ${now}, ${repo}, '/', ${`{${days === undefined ? "" : `"days": ${days}, `}"repo_name": ${pyJson(name)}}`})`;
+  const [{ id }] = await tx`SELECT LAST_INSERT_ID() AS id`;
+  for (const username of users.slice(0, 50)) { // USER_ACTIVITIES_GENERATE_LIMIT
+    await tx`INSERT INTO UserActivity (username, activity_id, timestamp) VALUES (${username}, ${id}, ${now})`;
+  }
 }
 
 // The library has already changed, so any failure is final, as it is in Seahub.
@@ -41,28 +45,31 @@ export function reposRoutes(app: Hono, sql: SQL, { guard, reply, call }: Helpers
     const auth = await guard(c);
     const { user } = auth;
     const settings = auth.settings as Settings;
-    query(c, []);
+    const web = query(c, ["from"])("from") === "web"; // The web app needs no sync token.
     if (!settings.libraries?.create || !english(c)) fallback();
     const data = await form(c, true);
     const name = data("name");
-    if (!name || data("passwd") || data("library_template")) return fallback();
-    const repo = data("repo_id");
+    if (!name || data("library_template")) return fallback();
+    const repo = data("repo_id"), password = data("passwd");
+    if (password && (repo || settings.library?.resetPasswords !== false)) fallback();
     if (repo) {
       const version = data("enc_version") ?? "";
       if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(repo) || !/^[2-4]$/.test(version) ||
-          Number(version) > settings.libraryVersion || !settings.encryptedLibraries) fallback();
-      if (settings.checkOverrides &&
-          (await sql`SELECT 1 FROM constance_config WHERE constance_key=${settings.encryptedKey} LIMIT 1`).length) fallback();
+          Number(version) > settings.libraryVersion) fallback();
     }
+    if ((repo || password) && (!settings.encryptedLibraries || (settings.checkOverrides &&
+        (await sql`SELECT 1 FROM constance_config WHERE constance_key=${settings.encryptedKey} LIMIT 1`).length))) fallback();
     const info = await call<RepoInfo>("repo-create", user, {
-      name, desc: data("desc") ?? "", roles: settings.libraries!.createRoles,
+      name, desc: data("desc") ?? "", roles: settings.libraries!.createRoles, web,
+      ...(password ? { password, encVersion: settings.libraryVersion, pwdHashAlgo: settings.hashAlgorithm || null,
+        pwdHashParams: settings.hashParams || null } : {}),
       ...(repo ? { repo, encVersion: Number(data("enc_version")), magic: data("magic"), randomKey: data("random_key"),
         salt: data("salt"), pwdHash: data("pwd_hash"), pwdHashAlgo: data("pwd_hash_algo"),
         pwdHashParams: data("pwd_hash_params") } : {}),
     });
     return finish((async () => {
       await sql.begin(tx => activity(tx, "create", user, info.repo.id, name));
-      return reply(c, downloadInfo(user, info));
+      return reply(c, downloadInfo(user, { ...info, token: info.token ?? "" }));
     })());
   });
 

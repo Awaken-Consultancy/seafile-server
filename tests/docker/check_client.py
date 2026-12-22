@@ -157,12 +157,72 @@ try:
     unseen = "/api2/unseen_messages/"
     db("DELETE FROM notifications_usernotification")
     assert same(unseen, alice) == {"count": 0}
+    feeds = ["/api/v2.1/" + suffix + "/" for suffix in
+             ("notifications", "sdoc-notifications", "all-notifications", "sys-user-notifications/unseen")]
+    for path in feeds:
+        same(path, alice)
+    inbox_repo = library(admin, "Notices")
+    share(admin, inbox_repo, "r", username=alice_id)
+    db(f"INSERT INTO notifications_usernotification (to_user,msg_type,detail,timestamp,seen) VALUES "
+       f"('{alice_id}', 'file_uploaded', JSON_OBJECT('file_name','demo.txt','uploaded_to','/docs/',"
+       f"'repo_id','{inbox_repo}'),UTC_TIMESTAMP() - INTERVAL 1 DAY,1)")
+    combined = same(feeds[2], alice)
+    assert combined["general"]["count"] == 2 and combined["total_unseen_count"] == 1
+    for path in ("?page=1&per_page=1", "?page=2&per_page=1", "?page=3&per_page=1", "?per_page=1"):
+        same(feeds[0] + path, alice)
+        same(feeds[2] + path, alice)
+    assert same(feeds[0], bob)["count"] == 0
+    assert same(unseen, alice) == {"count": 1}
+    db("DELETE FROM notifications_usernotification")
+    call("DELETE", f"/api2/repos/{inbox_repo}/", admin)
+    log.info("notification feeds match including uploads, shares, pagination and isolation")
     db("INSERT INTO notifications_usernotification (to_user,msg_type,detail,timestamp,seen) VALUES " + ",".join(
         f"('{user}','repo_share','{{}}',UTC_TIMESTAMP(),{seen})"
         for user, seen in ((alice_id, 0), (alice_id, 0), (alice_id, 1), (bob_id, 0))))
     assert same(unseen, alice) == {"count": 2} and same(unseen, bob) == {"count": 1}
     assert db("SELECT COUNT(*) FROM notifications_usernotification WHERE seen=0") == "3"
     log.info("unread count matches and marks nothing as seen")
+    for prefix, table, owner in (("", "notifications_usernotification", "to_user"),
+                                 ("sdoc-", "sdoc_notification", "username")):
+        if prefix:
+            for recipient in (alice_id, bob_id):
+                db(f"INSERT INTO sdoc_notification (username,doc_uuid,msg_type,detail,created_at,seen) "
+                   f"VALUES ('{recipient}',UUID(),'reply','{{}}',UTC_TIMESTAMP(),0)")
+        route = f"/api/v2.1/{prefix}notification"
+        nid = db(f"SELECT MIN(id) FROM {table} WHERE {owner}='{alice_id}' AND seen=0")
+        assert call("PUT", route + "/", bob, data={"notice_id": nid})[0] == 403
+        assert db(f"SELECT seen FROM {table} WHERE id={nid}") == "0"
+        assert call("PUT", route + "/", alice, data={"notice_id": nid})[:3] == (200, "hono", {"success": True})
+        assert db(f"SELECT seen FROM {table} WHERE id={nid}") == "1"
+        assert call("PUT", route + "s/", alice)[:2] == (200, "hono")
+        assert call("DELETE", route + "s/", alice)[:2] == (200, "hono")
+        assert db(f"SELECT COUNT(*) FROM {table} WHERE {owner}='{alice_id}'") == "0"
+        assert db(f"SELECT COUNT(*) FROM {table} WHERE {owner}='{bob_id}' AND seen=0") == "1"
+    assert call("PUT", feeds[2], bob)[:2] == (200, "hono")
+    assert same(unseen, bob) == {"count": 0}
+    assert db(f"SELECT seen FROM sdoc_notification WHERE username='{bob_id}'") == "1"
+
+    activities = "/api/v2.1/activities/"
+    activity_repo = str(uuid.uuid4())
+    for index, (actor, operation, kind, path, detail) in enumerate((
+        (alice_id, "create", "repo", "/", {}),
+        (bob_id, "rename", "file", "/new.txt", {"old_path": "/old.txt"}),
+        (alice_id, "move", "dir", "/d", {"old_path": "/sub/d"}),
+        (alice_id, "rename", "repo", "/", {"old_repo_name": "Old"}),
+        (bob_id, "clean-up-trash", "repo", "/", {"days": 30}),
+    )):
+        stamp = f"2035-01-01 00:00:0{index}"
+        payload = json.dumps({"repo_name": "Feed", **detail})
+        db(f"""INSERT INTO Activity (op_type, op_user, obj_type, timestamp, repo_id, path, detail)
+               VALUES ('{operation}', '{actor}', '{kind}', '{stamp}', '{activity_repo}', '{path}', '{payload}');
+               INSERT INTO UserActivity (username, activity_id, timestamp) VALUES ('{alice_id}', LAST_INSERT_ID(), '{stamp}')""")
+    feed = same(activities, alice)["events"]
+    assert [e["op_type"] for e in feed[:5]] == ["clean-up-trash", "rename", "move", "rename", "create"]
+    assert same(activities + "?page=2&per_page=2", alice)["events"] == feed[2:4]
+    by_actor = activities + "?op_user=" + urllib.parse.quote(bob_id)
+    assert same(by_actor, alice)["events"][:2] == [feed[0], feed[3]]
+    assert all(e["repo_id"] != activity_repo for e in same(activities, bob)["events"])
+    log.info("activity feed matches Seahub for pagination, actor filtering and user isolation")
 
     # Avatars.
     def avatar(email, size=256):
@@ -210,7 +270,7 @@ try:
     assert len(same(STARS, admin)["starred_item_list"]) == 10
     preview = f"/api2/repos/{repo}/thumbnail/?p=/photo.PNG&size=256"
     thumbnail = call("GET", preview, admin)
-    assert thumbnail[:2] == (200, "seahub") and thumbnail[2].startswith(b"\xff\xd8")
+    assert thumbnail[:2] == (200, "hono") and thumbnail[2].startswith(b"\xff\xd8")
     hit = call("GET", preview, admin)
     assert hit[:3] == (200, "hono", thumbnail[2])
     assert hit[3]["Content-Type"] == thumbnail[3]["Content-Type"]
@@ -325,6 +385,9 @@ try:
     shell('kill -TERM "$(cat /opt/seafile/pids/seahub.pid)"')
     wait_until("Gunicorn stopped", lambda: shell("pgrep -f seahub[.]wsgi >/dev/null || echo stopped", check=False) == "stopped",
                timeout=60, interval=1)
+    for path in feeds[1::2]:
+        assert call("GET", path, admin)[:2] == (200, "hono")
+    assert call("GET", by_actor, alice)[:2] == (200, "hono")
     assert call("GET", preview, device, headers=headers)[:3] == (200, "hono", thumbnail[2])
     assert call("GET", "/api2/ping/", None, headers=QT)[:3] == (200, "seahub", "pong")  # no backend header on ping
     assert login(admin_id, headers, platform="mac", device_id="c" * 40, device_name="laptop", client_version="9.0.16",

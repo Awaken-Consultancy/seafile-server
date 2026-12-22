@@ -42,3 +42,8 @@ import { publicApp } from "./public";
 if (sql) {
   Bun.serve({ hostname: "127.0.0.1", port: 8094, fetch: publicApp(sql).fetch });
 }
+
+import { filesApp } from "./files";
+if (sql) {
+  Bun.serve({ hostname: "127.0.0.1", port: 8091, fetch: filesApp(sql).fetch });
+}

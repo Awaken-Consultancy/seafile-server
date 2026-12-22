@@ -44,12 +44,12 @@ jobs:
         run: docker build -t seafile-mc:13.0.32-webapi webapi
       - name: Verify native handlers and Seahub fallback
         working-directory: seafile-server
-        timeout-minutes: 40
+        timeout-minutes: 70
         run: |
           image=seafile-mc:13.0.32-webapi
           python3 tests/docker/check_native.py "$image" --idle
           python3 tests/docker/check_auth.py "$image" --idle
-          for suite in replay writes web_writes repos client libraries web history shares links public_links; do
+          for suite in replay writes web_writes repos client libraries web history shares links public_links accounts file_views library_views; do
             python3 "tests/docker/check_${suite}.py" "$image"
           done
       - name: Exercise concurrent transfers against indexed history

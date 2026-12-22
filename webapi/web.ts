@@ -1,21 +1,29 @@
+import { pyQuote } from "./writes";
 import { Hono, type Context } from "hono";
 import type { SQL } from "bun";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import type { SessionPolicy } from "./session";
+import { loginPage, loginPost, type LoginPage } from "./login";
+import type { LogoutPage } from "./accounts";
 import { inflateSync } from "node:zlib";
 
 // Written by export_shell.py at Seahub startup. Private: holds SECRET_KEY.
 export type Web = {
+  session?: SessionPolicy | null;
+  login?: LoginPage | null;
+  logout?: LogoutPage | null;
   ready: boolean; secret: string; constance: string;
   sessionCookie: string; languageCookie: string; csrfCookie: string; csrfAttributes: string; csrfAge: number;
   csrf: { header: string; trustedOrigins: string[]; cookieDomain: string | null } | null;
   previewMax: number; fileFlags: Record<string, [preview: boolean, edit: boolean][] | null> | null;
+  thumbnailDefaultSize?: number;
   cachedThumbnails?: boolean; thumbnailImages?: string[];
   officeAgent: string; thumbnailExtensions: string[]; shell: Record<"true" | "false", string> | null;
 };
 
 export const readWeb = () => Bun.file("/run/seafile-public/web.json").json().catch(() => null) as Promise<Web | null>;
 const env = process.env;
-const ccnet = env.SEAFILE_MYSQL_DB_CCNET_DB_NAME || "ccnet_db";
+export const ccnet = env.SEAFILE_MYSQL_DB_CCNET_DB_NAME || "ccnet_db";
 export const seafile = env.SEAFILE_MYSQL_DB_SEAFILE_DB_NAME || "seafile_db";
 
 export function cookies(header: string) {
@@ -72,7 +80,7 @@ export async function sessionUser(sql: SQL, c: Context, web: Web) {
   const md5 = (s: string) => createHash("md5").update(s).digest("hex");
   if (session!.password_session_password_hash_key !== md5(md5(passwd) + web.secret)) return null;
   if (!await sameConstance(sql, web)) return null;
-  return { user, refresh: null };
+  return { user, refresh: null, mobile: Boolean(session!.MOBILE_LOGIN) };
 }
 
 // Whether the admin web settings still match the ones exported at Seahub startup.
@@ -117,11 +125,12 @@ const TOKEN = /^(?:[A-Za-z0-9]{32}|[A-Za-z0-9]{64})$/;
 // them and SessionAuthentication.enforce_csrf runs CsrfViewMiddleware.process_view (5.2) instead.
 // `site` is scheme://host as Django sees it and `formToken` a POST form's csrfmiddlewaretoken.
 // False is not a verdict: Seahub repeats the check, so anything unclear is false as well.
-export function csrfAllows(web: Web, site: string, header: (name: string) => string | undefined, formToken?: string) {
+export function csrfAllows(web: Web, site: string, header: (name: string) => string | undefined, formToken?: string, anonymous = false) {
   const rules = web.csrf;
   const names = (header("Cookie") ?? "").split(";").map(pair => pair.split("=")[0].trim());
   // Of two cookies with one name Django reads the last, but the browser may have meant the first.
-  if (!rules || !URL_HOST.test(site) || [web.csrfCookie, web.sessionCookie].some(
+  const required = anonymous ? [web.csrfCookie] : [web.csrfCookie, web.sessionCookie];
+  if (!rules || !URL_HOST.test(site) || required.some(
     name => names.filter(n => n === name).length !== 1)) return false;
   const trusted = rules.trustedOrigins.map(value => {
     const [, scheme, host] = /^([^:/]+):\/\/([^/?#]*)/.exec(value) ?? ["", "", ""];
@@ -166,8 +175,9 @@ export const viewport = (agent?: string, accept?: string) => handheld(agent, acc
 // react_fake_view pages without page-specific checks, plus lib_view.
 const SHELL = /^\/(?:|libraries\/|my-libs\/|my-libs\/deleted\/|starred\/|shared-libs\/|groups\/|group\/\d+\/|activities\/(?:all|mine)\/|linked-devices\/|share-admin-(?:libs|folders|share-links|upload-links)\/|library\/[-0-9a-f]{36}\/(?:([^/]+)\/(.*))?)$/;
 
-export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: object) => Promise<T>) {
-  const app = new Hono();
+export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: object, timeout?: number) => Promise<T>) {
+  const app = new Hono<{ Bindings: Bun.Server<unknown> }>();
+  app.post("/accounts/login/", c => loginPost(c, sql));
   app.get("*", async c => {
     const fallback = () => c.body(null, 418);
     const raw = new URL(c.req.url).pathname;
@@ -175,8 +185,34 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
     try { path = decodeURIComponent(raw); } catch { return fallback(); }
     const match = SHELL.exec(path);
     const web = await readWeb();
+    if (path === "/accounts/login/" && web) return loginPage(c, sql, web);
     const agent = c.req.header("User-Agent");
     if (!web?.shell || agent?.includes(web.officeAgent)) return fallback();
+    // A new thumbnail can wait for others. Bun closes idle requests after 10 seconds.
+    if (path.startsWith("/thumbnail/")) c.env.timeout(c.req.raw, 60);
+    const create = /^\/thumbnail\/([-0-9a-f]{36})\/create\/$/.exec(path);
+    if (create && web.cachedThumbnails) {
+      if (c.req.method !== "GET" || c.req.header("X-Requested-With") !== "XMLHttpRequest") return fallback();
+      const params = new URL(c.req.url).searchParams;
+      const file = params.get("path");
+      const size = params.get("size") ?? String(web.thumbnailDefaultSize);
+      const ext = file?.split("/").at(-1)?.match(/\.([^.]+)$/)?.[1].toLowerCase();
+      // generate_thumbnail rejects video before checking the cache. Restrict hits to known images.
+      if (!file?.startsWith("/") || !ext || !web.thumbnailImages?.includes(ext) ||
+          params.size !== (params.has("size") ? 2 : 1) || !/^\d{1,5}$/.test(size) ||
+          Number(size) < 1 || Number(size) > 4096) return fallback();
+      const session = await sessionUser(sql, c, web);
+      if (!session) return fallback();
+      const repo = create[1];
+      await rpc("thumbnail", session.user, { repo, size: Number(size), path: file }, 25_000);
+      // Django normalizes size on disk, but echoes the original spelling in get_thumbnail_src.
+      const src = pyQuote(`thumbnail/${repo}/${size}/${file.slice(1)}`);
+      c.header("X-Seafile-Backend", "hono");
+      c.header("Vary", "Accept-Language, Cookie");
+      c.header("Content-Language", "en");
+      return c.body(`{"encoded_thumbnail_src": ${JSON.stringify(src)}}`, 200,
+        { "Content-Type": "application/json; charset=utf-8" });
+    }
     const preview = /^\/thumbnail\/([-0-9a-f]{36})\/([1-9]\d{0,3})\/([^/].*)$/.exec(path);
     if (preview && web.cachedThumbnails) {
       if (c.req.method !== "GET" || ["Range", "If-Range", "If-Match", "If-None-Match", "If-Unmodified-Since"]
@@ -185,15 +221,15 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
       if (!session) return fallback();
       const [, repo, size, file] = preview;
       const { data, mtime } = await rpc<{ data: string; mtime: number }>("thumbnail", session.user,
-        { repo, size: Number(size), path: "/" + file });
+        { repo, size: Number(size), path: "/" + file }, 25_000);
       const modified = new Date(mtime * 1000).toUTCString();
       const since = c.req.header("If-Modified-Since");
       if (since && new Date(since).toUTCString() !== since) return fallback();
       c.header("X-Seafile-Backend", "hono");
       c.header("Vary", "Accept-Language, Cookie");
       c.header("Content-Language", "en");
-      c.header("Last-Modified", modified);
-      if (since && Date.parse(since) >= mtime * 1000) return c.body(null, 304);
+      if (mtime) c.header("Last-Modified", modified); // none for a new thumbnail
+      if (since && mtime && Date.parse(since) >= mtime * 1000) return c.body(null, 304);
       return c.body(Buffer.from(data, "base64"), 200, {
         "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=604800",
       });
@@ -236,6 +272,7 @@ export function webApp(sql: SQL, rpc: <T>(op: string, user: string, args?: objec
     c.header("X-Seafile-Backend", "hono");
     return c.body(html, 200, { "Content-Type": "text/html; charset=utf-8" });
   });
+  app.notFound(c => c.body(null, 418)); // "*" does not match a name with a line separator, U+2028.
   app.onError((err, c) => {
     console.warn("web shell unavailable", (err as { code?: string }).code ?? err.name);
     return c.body(null, 418);

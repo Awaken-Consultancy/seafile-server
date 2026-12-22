@@ -70,6 +70,7 @@ def library_settings():
         == (database["HOST"], int(database["PORT"]), database["NAME"])
     )
     return {
+        "activities": activity and utils.EVENTS_ENABLED and not utils.is_pro_version(),
         "create": activity
         and receivers(signals.repo_created) == {"seahub.handlers.repo_created_cb"}
         and not (settings.ENABLE_METADATA_MANAGEMENT and settings.ENABLE_METADATA_FOR_NEW_LIBRARY),
@@ -146,6 +147,31 @@ def share_settings(prefix):
     }
 
 
+def library_view_settings(activity):
+    """Inputs of library.ts and trash.ts, or None to keep them in Seahub."""
+    from constance import config
+    from seahub import signals
+    from seahub.views.file import ENABLE_ONLYOFFICE
+
+    # Read first: a web setting changed after this no longer matches in Hono.
+    constance = constance_hash()
+    if settings.CLOUD_MODE:
+        return None
+    return {
+        "constance": constance,
+        # None while the office suite depends on the library.
+        "onlyOffice": None if settings.ENABLE_MULTIPLE_OFFICE_SUITE else bool(ENABLE_ONLYOFFICE),
+        "snapshotLabels": bool(settings.ENABLE_REPO_SNAPSHOT_LABEL),
+        "resumable": bool(settings.ENABLE_RESUMABLE_FILEUPLOAD),
+        "resetPasswords": bool(settings.ENABLE_RESET_ENCRYPTED_REPO_PASSWORD),
+        "historySetting": bool(config.ENABLE_REPO_HISTORY_SETTING),
+        "cleanTrash": activity
+        and bool(config.ENABLE_USER_CLEAN_TRASH)
+        and receivers(signals.clean_up_repo_trash) == {"seahub.handlers.clean_up_repo_trash_cb"},
+        "restore": activity and receivers(signals.repo_restored) == {"seahub.handlers.repo_restored_cb"},
+    }
+
+
 def export_settings():
     dest = Path("/run/seafile-public/settings.json")
     flags = ("DISABLE_SYNC_WITH_ANY_FOLDER", "CLIENT_SSO_VIA_LOCAL_BROWSER")
@@ -219,6 +245,10 @@ def export_settings():
     except Exception:
         logging.getLogger(__name__).exception("Library creation and deletion stay in Seahub")
     try:
+        values["library"] = library_view_settings(values.get("libraries", {}).get("activities", False))
+    except Exception:
+        logging.getLogger(__name__).exception("Library details and trash stay in Seahub")
+    try:
         values["links"] = link_settings()
     except Exception:
         logging.getLogger(__name__).exception("Share and upload links stay in Seahub")
@@ -226,6 +256,11 @@ def export_settings():
         values["sharing"] = share_settings(prefix)
     except Exception:
         logging.getLogger(__name__).exception("Sharing stays in Seahub")
+    try:
+        from seahub.export_accounts import account_settings
+        values["accounts"] = account_settings(receivers)
+    except Exception:
+        logging.getLogger(__name__).exception("Groups and user lookup stay in Seahub")
     if hasattr(settings, "DESKTOP_CUSTOM_LOGO"):
         values["logo"] = settings.MEDIA_URL + settings.DESKTOP_CUSTOM_LOGO
     if hasattr(settings, "DESKTOP_CUSTOM_BRAND"):
