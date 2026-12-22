@@ -328,6 +328,14 @@ scan_trash (void *data)
     return TRUE;
 }
 
+/* A timer that returns FALSE runs once. */
+static int
+scan_trash_once (void *data)
+{
+    scan_trash (data);
+    return FALSE;
+}
+
 static void
 init_scan_trash_timer (SeafRepoManagerPriv *priv, GKeyFile *config)
 {
@@ -344,6 +352,10 @@ init_scan_trash_timer (SeafRepoManagerPriv *priv, GKeyFile *config)
 
     priv->scan_trash_timer = ccnet_timer_new (scan_trash, NULL,
                                               scan_days * 24 * 3600 * 1000);
+
+    /* The first periodic scan is a whole scan_days away. A server that restarts
+     * more often would never empty its trash. */
+    ccnet_timer_new (scan_trash_once, NULL, 60 * 1000);
 }
 
 SeafRepoManager*

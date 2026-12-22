@@ -18,8 +18,11 @@ let host: string | undefined;
 export function seahubCache(login: { cacheHost: string }) {
   if (!cache || host !== login.cacheHost) {
     const password = process.env.REDIS_PASSWORD;
-    cache = new RedisClient(`redis://${password ? ":" + encodeURIComponent(password) + "@" : ""}${login.cacheHost}`,
+    const client = new RedisClient(`redis://${password ? ":" + encodeURIComponent(password) + "@" : ""}${login.cacheHost}`,
       { connectionTimeout: 1000, maxRetries: 1 });
+    // Bun never reconnects a client that lost Redis, so the next caller makes a new one.
+    client.onclose = () => { if (cache === client) cache = undefined; };
+    cache = client;
     host = login.cacheHost;
   }
   return cache;

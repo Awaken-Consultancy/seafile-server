@@ -715,6 +715,12 @@ seaf_repo_manager_list_garbage_repos (SeafRepoManager *mgr)
     return repo_ids;
 }
 
+gint64
+seaf_repo_manager_count_trash_repos (SeafRepoManager *mgr)
+{
+    return seaf_db_get_int64 (seaf->db, "SELECT COUNT(*) FROM RepoTrash");
+}
+
 void
 seaf_repo_manager_remove_garbage_repo (SeafRepoManager *mgr, const char *repo_id)
 {

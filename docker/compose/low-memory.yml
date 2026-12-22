@@ -2,7 +2,7 @@
 services:
   seafile:
     environment:
-      GUNICORN_CMD_ARGS: "--workers 1"
+      GUNICORN_CMD_ARGS: "${GUNICORN_CMD_ARGS:---workers 1}"
       MALLOC_ARENA_MAX: "2"
       SEAFILE_GO_FS_CACHE_MAX_MB: "64"
   db:

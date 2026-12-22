@@ -994,6 +994,11 @@ delete_garbaged_repos (int dry_run, int thread_num)
 
     seaf_message ("=== Repos deleted by users ===\n");
     del_repos = seaf_repo_manager_list_garbage_repos (seaf->repo_mgr);
+    gint64 in_trash = seaf_repo_manager_count_trash_repos (seaf->repo_mgr);
+    if (in_trash > 0)
+        seaf_message ("%"G_GINT64_FORMAT" deleted libraries are still in the trash and keep their blocks. "
+                      "They can be collected once they expire or an admin removes them from the trash.\n",
+                      in_trash);
 
     if (!dry_run && del_repos) {
         async_queue = g_async_queue_new ();

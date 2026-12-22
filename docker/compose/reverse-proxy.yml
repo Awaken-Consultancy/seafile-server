@@ -1,0 +1,25 @@
+# Override for a server that already runs a reverse proxy such as Nginx Proxy Manager.
+# Set in .env: PROXY_NETWORK (the proxy's existing docker network) and SEAFILE_BIND_ADDRESS
+# (a LAN or VPN address, never 0.0.0.0). The proxy reaches Seafile at http://seafile:80.
+services:
+  db:
+    command:
+      - --max-allowed-packet=256M
+      - --wait-timeout=600
+      - --interactive-timeout=600
+      - --net-read-timeout=120
+      - --net-write-timeout=120
+      - --innodb-buffer-pool-size=${INNODB_BUFFER_POOL_SIZE:-256M}
+      - --innodb-flush-log-at-trx-commit=2
+  seafile:
+    environment:
+      SEAFILE_LOG_TO_STDOUT: ${SEAFILE_LOG_TO_STDOUT:-true}
+    ports:
+      - "${SEAFILE_BIND_ADDRESS:?Set the LAN or VPN address}:${SEAFILE_DIRECT_PORT:-8091}:80"
+    networks:
+      - seafile-net
+      - proxy
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:?Set the docker network of the reverse proxy}

@@ -38,6 +38,17 @@ route = """
 route += route.replace("/api2/ping/", "/api2/server-info/").replace(
     'if ($http_authorization != "")', 'if ($http_authorization ~* "^basic")'
 )
+route += """
+    location = /healthz {
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 5s;
+        proxy_pass http://127.0.0.1:8093;
+        access_log off;
+    }
+"""
 # Transfer links, simple writes, sharing, shared links and the library list (writes.ts). It must precede
 # the read location: it also matches dir/ and passes GETs through.
 # Only an explicit handoff permits replay. A gateway error can follow a committed write.

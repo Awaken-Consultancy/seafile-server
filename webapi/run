@@ -18,5 +18,5 @@ os.umask(0o007)
 keys = ("HOST", "PORT", "USER", "PASSWORD", "SEAHUB_DB_NAME", "CCNET_DB_NAME", "SEAFILE_DB_NAME")
 env = {"SEAFILE_MYSQL_DB_" + k: os.getenv("SEAFILE_MYSQL_DB_" + k, "") for k in keys}
 # Login attempt counters live in Seahub's Redis cache.
-env.update({k: os.getenv(k, "") for k in ("CACHE_PROVIDER", "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD")})
+env.update({k: os.getenv(k, "") for k in ("CACHE_PROVIDER", "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "MEMCACHED_HOST", "MEMCACHED_PORT")})
 os.execve("/usr/local/bin/bun", ["bun", "--smol", "/opt/webapi/server.js"], env)

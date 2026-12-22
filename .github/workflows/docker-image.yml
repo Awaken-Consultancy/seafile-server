@@ -33,6 +33,11 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: seafile-mc:13.0.32-fork
+          labels: |
+            org.opencontainers.image.version=13.0.32-fork-${{ github.sha }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Seafile 13.0.32 with the fork's fixes, listed at https://github.com/${{ github.repository }}/commits/${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Check fixes (C fileserver)
@@ -41,7 +46,7 @@ jobs:
         run: python3 seafile-server/tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork --go-fileserver
       - name: Build native image and run Bun tests
         working-directory: seafile-server
-        run: docker build -t seafile-mc:13.0.32-webapi webapi
+        run: docker build --label "org.opencontainers.image.version=13.0.32-webapi-${GITHUB_SHA}" -t seafile-mc:13.0.32-webapi webapi
       - name: Verify native handlers and Seahub fallback
         working-directory: seafile-server
         timeout-minutes: 100
@@ -49,7 +54,7 @@ jobs:
           image=seafile-mc:13.0.32-webapi
           python3 tests/docker/check_native.py "$image" --idle
           python3 tests/docker/check_auth.py "$image" --idle
-          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments file_views library_views; do
+          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments operations file_views library_views; do
             python3 "tests/docker/check_${suite}.py" "$image"
           done
       - name: Exercise concurrent transfers against indexed history
@@ -58,9 +63,9 @@ jobs:
       - name: Push
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          for tag in 13.0.32-fork "13.0.32-fork-${GITHUB_SHA::7}"; do
-            docker tag seafile-mc:13.0.32-fork "$IMAGE:$tag"
-            docker push "$IMAGE:$tag"
+          for name in 13.0.32-fork 13.0.32-webapi; do
+            for tag in "$name" "$name-${GITHUB_SHA::7}"; do
+              docker tag "seafile-mc:$name" "$IMAGE:$tag"
+              docker push "$IMAGE:$tag"
+            done
           done
-          docker tag seafile-mc:13.0.32-webapi "$IMAGE:13.0.32-webapi"
-          docker push "$IMAGE:13.0.32-webapi"

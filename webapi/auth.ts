@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
-import { RedisClient, type SQL } from "bun";
+import type { SQL } from "bun";
+import { seahubCache } from "./login";
 import { rpc } from "./native";
 
 type Login = {
@@ -87,7 +88,6 @@ export const anonThrottled = throttle(60);
 
 export function authApp(sql: SQL) {
   const app = new Hono();
-  const redis = new Map<string, RedisClient>();
   const env = process.env;
 
   app.post("/api2/auth-token/", async c => {
@@ -128,9 +128,7 @@ export function authApp(sql: SQL) {
     const error = (message: string) => c.json({ non_field_errors: [message] }, 400);
     if (result.status === "disabled") return error("User account is disabled.");
     if (result.status === "bad") {
-      const url = `redis://${env.REDIS_PASSWORD ? ":" + encodeURIComponent(env.REDIS_PASSWORD) + "@" : ""}${login.cacheHost}`;
-      let cache = redis.get(url);
-      if (!cache) redis.set(url, cache = new RedisClient(url, { connectionTimeout: 1000, maxRetries: 1 }));
+      const cache = seahubCache(login);
       const key = login.keyPrefix + pyQuote("UserLoginAttempt_" + username).slice(0, 200);
       // Count first: parallel guesses must not all pass a check on the old value.
       const first = await cache.send("SET", [key, "1", "EX", String(login.attemptTimeout), "NX"]) !== null;

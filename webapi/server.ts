@@ -50,3 +50,28 @@ import { filesApp } from "./files";
 if (sql) {
   Bun.serve({ hostname: "127.0.0.1", port: 8091, fetch: filesApp(sql).fetch });
 }
+
+import { healthApp } from "./health";
+import { seahubCache } from "./login";
+if (sql) {
+  const redis = (env.CACHE_PROVIDER || "redis") === "redis";
+  Bun.serve({ hostname: "127.0.0.1", port: 8093, fetch: healthApp({
+    database: () => sql`SELECT 1`,
+    files: async () => {
+      const response = await fetch("http://127.0.0.1:8082/protocol-version", { signal: AbortSignal.timeout(2000) });
+      if (!response.ok) throw new Error("files unavailable");
+    },
+    cache: async () => {
+      if (redis) {
+        await seahubCache({ cacheHost: `${env.REDIS_HOST || "redis"}:${env.REDIS_PORT || 6379}` }).send("PING", []);
+        return;
+      }
+      const socket = await Bun.connect({
+        hostname: env.MEMCACHED_HOST || "memcached",
+        port: Number(env.MEMCACHED_PORT || 11211),
+        socket: { data() {}, open() {}, close() {}, error() {}, end() {} },
+      });
+      socket.end();
+    },
+  }).fetch });
+}

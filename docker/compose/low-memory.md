@@ -32,6 +32,59 @@ Add the mount, do not replace the existing one. Keep your existing cache
 provider, startup command, packet size and connection timeout. Check for
 an existing GUNICORN_CMD_ARGS first.
 
+## Behind an existing reverse proxy
+
+reverse-proxy.yml is an override for a server that already runs Nginx Proxy
+Manager or similar. Set these in .env:
+
+* PROXY_NETWORK: the existing Docker network of the proxy
+* SEAFILE_BIND_ADDRESS: a LAN or VPN address for the direct port
+* SEAFILE_DIRECT_PORT: 8091 by default
+* CSRF_TRUSTED_ORIGINS: every other address people sign in from, separated by
+  commas, for example http://192.0.2.10:8091. They are added to the ones in
+  seahub_settings.py. Leave ALLOWED_HOSTS at its default: a custom list sends
+  most browser requests back to Seahub.
+* GUNICORN_CMD_ARGS: for example "--workers 2 --timeout 300"
+* INNODB_BUFFER_POOL_SIZE: 256M by default. This wins over low-memory.cnf, so
+  set 32M when using both files.
+
+The override sends the logs of the server, file server and Seahub to
+docker logs. A power cut can lose the last second of database changes
+(innodb-flush-log-at-trx-commit=2). Keep Redis: with memcached, sign-in
+stays on Seahub.
+
+With the webapi image, GET /healthz answers 200 when the database, cache and
+file server respond and 503 otherwise, naming the part that failed. It does
+not check or wake Seahub.
+
+## Backup and restore
+
+backup.sh saves a running server from the Docker host:
+
+```sh
+./backup.sh /opt/seafile-data /path/to/backup
+```
+
+It dumps the three databases first, then copies the files. Do not run garbage
+collection at the same time. Nothing is ever deleted from the backup folder,
+so it grows until you prune it. Logs and other databases are not included.
+It contains passwords and keys, so keep it private.
+
+To restore, stop the seafile container, load the dump into the running
+database container, copy data/ back to seafile/ in the data folder and start
+the seafile container again:
+
+```sh
+gunzip -c BACKUP/databases/DATE.sql.gz | docker exec -i seafile-mysql \
+  sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb -uroot'
+rsync -a BACKUP/data/ /opt/seafile-data/seafile/
+```
+
+Deleted libraries stay in the trash for 30 days (expire_days in the
+library_trash section of seafile.conf). Garbage collection with --rm-deleted
+frees their space only after that, or after an admin deletes them from the
+trash, and reports how many it skipped.
+
 ## On-demand Seahub
 
 With the webapi build and the stock loopback Gunicorn configuration you can
@@ -340,6 +393,7 @@ python3 tests/docker/check_signin.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_admin.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_admin_logs.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_departments.py seafile-mc:13.0.32-webapi
+python3 tests/docker/check_operations.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_file_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_library_views.py seafile-mc:13.0.32-webapi
 python3 tests/docker/check_auth.py seafile-mc:13.0.32-webapi --idle

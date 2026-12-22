@@ -151,13 +151,25 @@ def patch_thumbnails(source):
     return source
 
 
+def patch_settings(source):
+    # After seahub_settings.py is loaded, so its own list is kept.
+    old = "\nif SEAFILE_SERVER_PROTOCOL and SEAFILE_SERVER_HOSTNAME:\n"
+    if source.count(old) != 1:
+        raise ValueError('Unexpected Seahub settings')
+    return source.replace(old, """
+CSRF_TRUSTED_ORIGINS = [*globals().get('CSRF_TRUSTED_ORIGINS', []), *(
+    origin.strip() for origin in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',') if origin.strip())]
+""" + old)
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1])
     for name, patch in [('api2/endpoints/file_history.py', patch_history), ('share/utils.py', patch_admin),
                         ('api2/endpoints/shared_repos.py', patch_unshare),
                         ('api2/endpoints/internal_api.py', patch_link_access),
                         ('api2/endpoints/file_comments.py', patch_comments),
-                        ('api2/views.py', patch_file_detail), ('thumbnail/views.py', patch_thumbnails)]:
+                        ('api2/views.py', patch_file_detail), ('thumbnail/views.py', patch_thumbnails),
+                        ('settings.py', patch_settings)]:
         path = root / name
         patched = patch(path.read_text())
         compile(patched, str(path), 'exec')
