@@ -191,6 +191,34 @@ class Checks:
         assert status != 200 and head()["commit_id"] == merged["commit_id"], f"new encryption settings accepted ({status})"
         return "old edit merged with the new password, foreign settings refused"
 
+    def update_link_keeps_to_folder(self):
+        """An update link for one folder must not change files in another one."""
+        repo = self.new_repo("update-link")
+        for d in ("/a", "/b"):
+            self.srv.api("POST", f"/api2/repos/{repo}/dir/?p={d}", b"operation=mkdir")
+            assert self.upload(repo, [("f.txt", b"old")], parent_dir=d)[0] == 200
+
+        def update(op, target):
+            link = self.srv.api("GET", f"/api2/repos/{repo}/update-link/?p=/a" + ("&from=web" if op == "aj" else ""))
+            assert f"/update-{op}/" in link, link
+            body, ctype = multipart({"target_file": target}, [("f.txt", b"new")])
+            try:
+                self.srv.api("POST", link, body, raw=True, headers={"Content-Type": ctype})
+                return 200
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        ids = lambda: self.srv.api("GET", f"/api2/repos/{repo}/file/detail/?p=/b/f.txt")["id"]
+        before = ids()
+        for op in ("api", "aj"):
+            status = update(op, "/b/f.txt")
+            assert status == 403, f"update-{op} into another folder answered {status}"
+        assert ids() == before, "file in another folder was changed"
+        for op in ("api", "aj"):
+            status = update(op, "/a/f.txt")
+            assert status == 200, f"update-{op} in its own folder answered {status}"
+        return "other folder refused, own folder updated"
+
     def filehistory_index(self):
         """Startup adds the FileHistory index the shipped SQL forgets."""
         r = self.exec("python3", "/scripts/ensure_indexes.py")
@@ -220,7 +248,8 @@ def main():
         checks = Checks(srv)
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
                      "upload_survives_disconnect", "gc_removes_deleted_library",
-                     "damaged_block_refused", "edits_survive_password_change", "filehistory_index"):
+                     "damaged_block_refused", "edits_survive_password_change",
+                     "update_link_keeps_to_folder", "filehistory_index"):
             try:
                 results[name] = ("PASS", getattr(checks, name)())
             except Exception as e:

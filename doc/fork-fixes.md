@@ -19,7 +19,7 @@ Not changed: #3119 (quota refusal uses HTTP 443). Desktop clients depend on
 
 The branch also holds the fixes upstream made after 13.0.32, up to `61e09ed`
 (2026-12-21), and the ones from its open fix branches that are not released yet
-(`fix_uaf`, `add_pd_lock`, `check_perm`, `check_quota`, `check_block_and_fs`,
+(`fix_uaf`, `add_pd_lock`, `check_update`, `check_perm`, `check_quota`, `check_block_and_fs`,
 `fix_sql_injec`, `fix_stack_leak`, `fix_check_err`, `diff_limit` and some smaller
 ones). Different from upstream:
 
