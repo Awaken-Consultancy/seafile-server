@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/seafile-mc
@@ -19,11 +18,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: seafile-server
-      - uses: actions/checkout@v4  # tests/docker/check_fixes.py reuses its disposable server harness
-        with:
-          repository: ${{ github.repository_owner }}/seafile
-          ref: dev/client-safeguards
-          path: seafile
       - uses: docker/setup-buildx-action@v3
       - name: Build
         uses: docker/build-push-action@v6
@@ -40,28 +34,74 @@ jobs:
             org.opencontainers.image.description=Seafile 13.0.32 with the fork's fixes, listed at https://github.com/${{ github.repository }}/commits/${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Check fixes (C fileserver)
-        run: python3 seafile-server/tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork
-      - name: Check fixes (Go fileserver)
-        run: python3 seafile-server/tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork --go-fileserver
       - name: Build native image and run Bun tests
         working-directory: seafile-server
         run: docker build --label "org.opencontainers.image.version=13.0.32-webapi-${GITHUB_SHA}" -t seafile-mc:13.0.32-webapi webapi
-      - name: Verify native handlers and Seahub fallback
+      - name: Save both images
+        run: docker save seafile-mc:13.0.32-fork seafile-mc:13.0.32-webapi | zstd -T0 -o images.tar.zst
+      # The other jobs load exactly this build, so a failed one can be rerun on its own.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suites:  # each group takes about as long as the others
+          - fixes native protected_links bench
+          - admin links client web history departments admin_logs user_calls
+          - shares operations public_links web_writes libraries auth
+          - library_views repos accounts file_views signin writes replay
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: seafile-server
+      - uses: actions/checkout@v4  # the tests reuse its disposable server harness
+        with:
+          repository: ${{ github.repository_owner }}/seafile
+          ref: dev/client-safeguards
+          path: seafile
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - run: zstd -dc images.tar.zst | docker load && rm images.tar.zst
+      - name: Run the suites
         working-directory: seafile-server
-        timeout-minutes: 100
         run: |
           image=seafile-mc:13.0.32-webapi
-          python3 tests/docker/check_native.py "$image" --idle
-          python3 tests/docker/check_auth.py "$image" --idle
-          for suite in replay writes web_writes repos client libraries web history shares links public_links protected_links user_calls accounts signin admin admin_logs departments file_views library_views; do
-            python3 "tests/docker/check_${suite}.py" "$image"
+          for suite in ${{ matrix.suites }}; do
+            echo "::group::$suite"
+            case "$suite" in
+              fixes)
+                python3 tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork
+                python3 tests/docker/check_fixes.py --image seafile-mc:13.0.32-fork --go-fileserver ;;
+              native|auth) python3 "tests/docker/check_${suite}.py" "$image" --idle ;;
+              # Reads and restores the server's files, which belong to root on Linux.
+              operations) sudo python3 tests/docker/check_operations.py "$image" ;;
+              bench) python3 tests/docker/bench_load.py "$image" --seconds 60 ;;
+              *) python3 "tests/docker/check_${suite}.py" "$image" ;;
+            esac
+            echo "::endgroup::"
           done
-          # Reads and restores the server's files, which belong to root on Linux.
-          sudo python3 tests/docker/check_operations.py "$image"
-      - name: Exercise concurrent transfers against indexed history
-        working-directory: seafile-server
-        run: python3 tests/docker/bench_load.py seafile-mc:13.0.32-webapi --seconds 60
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - run: zstd -dc images.tar.zst | docker load
       - name: Push
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
