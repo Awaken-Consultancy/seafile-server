@@ -48,7 +48,7 @@ services:
       retries: 10
 
   seafile:
-    image: ${SEAFILE_IMAGE:-ghcr.io/hanzhi227/seafile-mc:13.0.32-fork}
+    image: ${SEAFILE_IMAGE:-ghcr.io/awaken-consultancy/seafile-mc:13.0.32-fork}
     container_name: seafile
     restart: unless-stopped
     # ports:

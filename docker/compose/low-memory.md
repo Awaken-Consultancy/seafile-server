@@ -10,7 +10,7 @@ docker build -t seafile-mc:13.0.32-webapi webapi
 ```
 
 CI publishes both tested images for amd64 as
-ghcr.io/hanzhi227/seafile-mc:13.0.32-fork and :13.0.32-webapi.
+ghcr.io/awaken-consultancy/seafile-mc:13.0.32-fork and :13.0.32-webapi.
 
 For the bundled Compose stack, keep low-memory.cnf beside the base Compose
 file. Set SEAFILE_IMAGE to the local tag in the existing environment. Check

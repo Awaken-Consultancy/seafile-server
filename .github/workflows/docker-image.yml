@@ -9,18 +9,20 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/seafile-mc
+  IMAGE: ghcr.io/awaken-consultancy/seafile-mc
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           path: seafile-server
-      - uses: docker/setup-buildx-action@v3
+      - uses: useblacksmith/setup-docker-builder@v2
+        with:
+          cache-key: docker/Dockerfile
       - name: Build
-        uses: docker/build-push-action@v6
+        uses: useblacksmith/build-push-action@v2
         with:
           context: seafile-server
           file: seafile-server/docker/Dockerfile
@@ -32,11 +34,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Seafile 13.0.32 with the fork's fixes, listed at https://github.com/${{ github.repository }}/commits/${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
       - name: Build native image and run Bun tests
         working-directory: seafile-server
-        run: docker build --label "org.opencontainers.image.version=13.0.32-webapi-${GITHUB_SHA}" -t seafile-mc:13.0.32-webapi webapi
+        # Only the default builder sees the image built above.
+        run: docker build --builder default --label "org.opencontainers.image.version=13.0.32-webapi-${GITHUB_SHA}" -t seafile-mc:13.0.32-webapi webapi
       - name: Save both images
         run: docker save seafile-mc:13.0.32-fork seafile-mc:13.0.32-webapi | zstd -T0 -o images.tar.zst
       # The other jobs load exactly this build, so a failed one can be rerun on its own.
@@ -50,7 +51,7 @@ jobs:
 
   test:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -61,12 +62,12 @@ jobs:
           - shares operations public_links web_writes libraries auth
           - library_views repos accounts file_views signin writes replay
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           path: seafile-server
-      - uses: actions/checkout@v4  # the tests reuse its disposable server harness
+      - uses: useblacksmith/checkout@v1  # the tests reuse its disposable server harness
         with:
-          repository: ${{ github.repository_owner }}/seafile
+          repository: hanzhi227/seafile
           ref: dev/client-safeguards
           path: seafile
       - uses: actions/download-artifact@v4
@@ -94,7 +95,7 @@ jobs:
 
   publish:
     needs: test
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       packages: write
     steps:

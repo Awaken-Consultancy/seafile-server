@@ -63,5 +63,5 @@ docker build -f docker/Dockerfile -t seafile-mc:13.0.32-fork .
 
 `docker/compose/seafile-server.yml` is the official 13 CE compose file with this
 image as the default, a redis health check, and a 300 s start grace period. Keep
-your existing `.env`, but set `SEAFILE_IMAGE=ghcr.io/hanzhi227/seafile-mc:13.0.32-fork`
+your existing `.env`, but set `SEAFILE_IMAGE=ghcr.io/awaken-consultancy/seafile-mc:13.0.32-fork`
 there, because the official `.env` overrides the compose default.
