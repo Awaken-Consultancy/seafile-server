@@ -50,6 +50,7 @@ enum UploadError {
     ERROR_BLOCK_MISSING,
     ERROR_INTERNAL,
     ERROR_UPLOAD_OFFSET,
+    ERROR_CHUNK_SIZE,
 };
 
 typedef struct Progress {
@@ -217,6 +218,9 @@ send_reply_by_error_code (evhtp_request_t *req, int error_code)
         break;
     case ERROR_UPLOAD_OFFSET:
         send_error_reply (req, EVHTP_RES_BADREQ, "Upload offset is invalid.\n");
+        break;
+    case ERROR_CHUNK_SIZE:
+        send_error_reply (req, EVHTP_RES_BADREQ, "Chunk size doesn't match Content-Range.\n");
         break;
     case ERROR_RECV:
     case ERROR_INTERNAL:
@@ -631,6 +635,9 @@ upload_api_cb(evhtp_request_t *req, void *arg)
             } else if (error->code == SEAF_ERR_GC_CONFLICT) {
                 error_code = -1;
                 send_error_reply (req, EVHTP_RES_CONFLICT, "GC Conflict.\n");
+            } else if (error->code == SEAF_ERR_CONCURRENT_UPLOAD) {
+                error_code = -1;
+                send_error_reply (req, EVHTP_RES_CONFLICT, "Concurrent upload conflict.\n");
             }
             g_clear_error (&error);
         }
@@ -1036,8 +1043,22 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
     int ret = 0;
     HttpServerStruct *htp_server = seaf->http_server;
     int cluster_shared_temp_file_mode = htp_server->cluster_shared_temp_file_mode;
+    SeafStat st;
 
     abs_path = g_build_path ("/", parent_dir, file_name, NULL);
+
+    if (seaf_fstat (fsm->fd, &st) < 0) {
+        seaf_warning ("Failed to stat block temp file: %s.\n", strerror(errno));
+        *error_code = ERROR_INTERNAL;
+        ret = -1;
+        goto out;
+    }
+    if ((gint64)st.st_size != fsm->rend - fsm->rstart + 1) {
+        seaf_warning ("Chunk size doesn't match Content-Range.\n");
+        *error_code = ERROR_CHUNK_SIZE;
+        ret = -1;
+        goto out;
+    }
 
     temp_file = seaf_repo_manager_get_upload_tmp_file (seaf->repo_mgr,
                                                        fsm->repo_id,
@@ -1109,7 +1130,6 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
             goto out;
         }
 
-        SeafStat st;
         if (seaf_fstat (tmp_fd, &st) < 0) {
             seaf_warning ("Failed to stat upload temp file %s: %s.\n",
                           temp_file, strerror(errno));
@@ -1127,6 +1147,17 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
     }
 
     if (copy_block_to_tmp_file (fsm->fd, tmp_fd, fsm->rstart) < 0) {
+        /* Drop the partial chunk, so that the client can send it again. */
+        if (ftruncate (tmp_fd, fsm->rstart) < 0)
+            seaf_warning ("Failed to truncate upload temp file %s: %s.\n",
+                          temp_file, strerror(errno));
+        *error_code = ERROR_INTERNAL;
+        ret = -1;
+        goto out;
+    }
+
+    if (seaf_fstat (tmp_fd, &st) < 0 || (gint64)st.st_size != fsm->rend + 1) {
+        seaf_warning ("Upload temp file %s doesn't have the expected size.\n", temp_file);
         *error_code = ERROR_INTERNAL;
         ret = -1;
         goto out;
@@ -1313,6 +1344,9 @@ upload_ajax_cb(evhtp_request_t *req, void *arg)
             } else if (error->code == SEAF_ERR_GC_CONFLICT) {
                 error_code = -1;
                 send_error_reply (req, EVHTP_RES_CONFLICT, "GC Conflict.\n");
+            } else if (error->code == SEAF_ERR_CONCURRENT_UPLOAD) {
+                error_code = -1;
+                send_error_reply (req, EVHTP_RES_CONFLICT, "Concurrent upload conflict.\n");
             }
             g_clear_error (&error);
         }
@@ -1486,7 +1520,8 @@ update_api_cb(evhtp_request_t *req, void *arg)
     send_success_reply (req);
 
 out:
-    if (fsm->rstart >= 0 && fsm->rend == fsm->fsize - 1) {
+    // Keep the record of an incomplete file, so that the upload can be resumed.
+    if (fsm->rstart >= 0 && fsm->rend == fsm->fsize - 1 && fsm->files) {
         // File upload success, try to remove tmp file from WebUploadTmpFile table
         char *abs_path;
 

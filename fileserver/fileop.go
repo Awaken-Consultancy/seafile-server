@@ -1401,6 +1401,10 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 	}
 	defer file.Close()
 
+	if handler.Size != fsm.rend-fsm.rstart+1 {
+		return &appError{nil, "Chunk size doesn't match Content-Range.\n", http.StatusBadRequest}
+	}
+
 	var f *os.File
 	filePath := filepath.Join("/", parentDir, filename)
 	tmpFile, err := repomgr.GetUploadTmpFile(repoID, filePath)
@@ -1456,11 +1460,6 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 		}
 	}
 
-	if fsm.rend == fsm.fsize-1 {
-		fsm.fileNames = append(fsm.fileNames, filepath.Base(filename))
-		fsm.files = append(fsm.files, tmpFile)
-	}
-
 	defer f.Close()
 	_, err = f.Seek(fsm.rstart, 0)
 	if err != nil {
@@ -1468,7 +1467,25 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 	}
 	_, err = io.Copy(f, file)
 	if err != nil {
+		// Drop the partial chunk, so that the client can send it again.
+		if truncErr := f.Truncate(fsm.rstart); truncErr != nil {
+			log.Warnf("failed to truncate upload temp file %s: %v", tmpFile, truncErr)
+		}
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
+	}
+	if fi.Size() != fsm.rend+1 {
+		err := fmt.Errorf("upload temp file %s has %d bytes, expected %d", tmpFile, fi.Size(), fsm.rend+1)
+		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
+	}
+
+	// Listed only once complete: clearTmpFile removes the temp file of a listed upload.
+	if fsm.rend == fsm.fsize-1 {
+		fsm.fileNames = append(fsm.fileNames, filepath.Base(filename))
+		fsm.files = append(fsm.files, tmpFile)
 	}
 
 	return nil
@@ -1734,13 +1751,14 @@ func parseUploadHeaders(r *http.Request) (*recvData, *appError) {
 	fsm := new(recvData)
 
 	// Update tokens may carry no parent_dir; every other token must.
+	isUpdate := op == "update" || op == "update-blks-api"
 	obj := make(map[string]interface{})
-	if err := json.Unmarshal([]byte(id), &obj); err != nil && op != "update" {
+	if err := json.Unmarshal([]byte(id), &obj); err != nil && !isUpdate {
 		err := fmt.Errorf("failed to decode obj data : %v", err)
 		return nil, &appError{err, "", http.StatusInternalServerError}
 	}
 	fsm.parentDir, _ = obj["parent_dir"].(string)
-	if fsm.parentDir == "" && op != "update" {
+	if fsm.parentDir == "" && !isUpdate {
 		err := fmt.Errorf("no parent_dir in access token")
 		return nil, &appError{err, "", http.StatusInternalServerError}
 	}
@@ -1754,8 +1772,8 @@ func parseUploadHeaders(r *http.Request) (*recvData, *appError) {
 	fsm.fsize = -1
 
 	ranges := r.Header.Get("Content-Range")
-	if ranges != "" {
-		parseContentRange(ranges, fsm)
+	if ranges != "" && !parseContentRange(ranges, fsm) {
+		return nil, &appError{nil, "Invalid Content-Range.\n", http.StatusBadRequest}
 	}
 
 	var contentLen int64
@@ -1892,6 +1910,8 @@ func postMultiFiles(rsp http.ResponseWriter, r *http.Request, repoID, parentDir,
 	if err != nil {
 		if errors.Is(err, ErrGCConflict) {
 			return &appError{nil, "GC Conflict.\n", http.StatusConflict}
+		} else if errors.Is(err, ErrConflict) {
+			return &appError{nil, "Concurrent upload conflict.\n", http.StatusConflict}
 		} else {
 			err := fmt.Errorf("failed to post files and gen commit: %v", err)
 			return &appError{err, "", http.StatusInternalServerError}
@@ -1938,8 +1958,12 @@ func checkFilesWithSameName(repo *repomgr.Repo, canonPath string, fileNames []st
 		return false
 	}
 
+	taken := make(map[string]bool)
+	for _, entry := range dir.Entries {
+		taken[entry.Name] = true
+	}
 	for _, name := range fileNames {
-		uniqueName := genUniqueName(name, dir.Entries)
+		uniqueName := genUniqueName(name, taken)
 		if uniqueName == "" {
 			return true
 		}
@@ -2000,6 +2024,9 @@ retry:
 		if err != ErrConflict {
 			err := fmt.Errorf("failed to generate new commit: %w", err)
 			return "", err
+		}
+		if retryCnt >= maxCommitRetries {
+			return "", fmt.Errorf("stop updating repo %s after %d retries: %w", repoID, maxCommitRetries, err)
 		}
 		retryCnt++
 		/* Sleep random time between 0 and 3 seconds. */
@@ -2071,6 +2098,8 @@ var (
 	ErrGCConflict = errors.New("GC Conflict")
 )
 
+const maxCommitRetries = 10
+
 func genNewCommit(repo *repomgr.Repo, base *commitmgr.Commit, newRoot, user, desc string, handleConncurrentUpdate bool, lastGCID string, checkGC bool) (string, error) {
 	var retryCnt int
 	repoID := repo.ID
@@ -2082,8 +2111,6 @@ func genNewCommit(repo *repomgr.Repo, base *commitmgr.Commit, newRoot, user, des
 		return "", err
 	}
 	var commitID string
-
-	maxRetryCnt := 10
 
 	for {
 		retry, err := genCommitNeedRetry(repo, base, commit, newRoot, user, handleConncurrentUpdate, &commitID, lastGCID, checkGC)
@@ -2097,7 +2124,7 @@ func genNewCommit(repo *repomgr.Repo, base *commitmgr.Commit, newRoot, user, des
 			return "", ErrConflict
 		}
 
-		if retryCnt < maxRetryCnt {
+		if retryCnt < maxCommitRetries {
 			/* Sleep random time between 0 and 3 seconds. */
 			random := rand.Intn(30) + 1
 			time.Sleep(time.Duration(random*100) * time.Millisecond)
@@ -2108,7 +2135,7 @@ func genNewCommit(repo *repomgr.Repo, base *commitmgr.Commit, newRoot, user, des
 			}
 			retryCnt++
 		} else {
-			err := fmt.Errorf("stop updating repo %s after %d retries", repoID, maxRetryCnt)
+			err := fmt.Errorf("stop updating repo %s after %d retries", repoID, maxCommitRetries)
 			return "", err
 		}
 	}
@@ -2466,33 +2493,40 @@ func postMultiFilesRecursive(repo *repomgr.Repo, dirID, toPath, user string, den
 }
 
 func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDirent, newDents []*fsmgr.SeafDirent, replaceExisted bool, names *[]string) error {
+	// Generated names avoid the names of all incoming entries, also of those not added yet.
+	taken := make(map[string]bool)
+	for _, entry := range *oldDents {
+		taken[entry.Name] = true
+	}
 	for _, dent := range newDents {
-		var replace bool
-		var uniqueName string
-		if replaceExisted {
+		taken[dent.Name] = true
+	}
+	added := make(map[string]bool)
+
+	for _, dent := range newDents {
+		if replaceExisted && !added[dent.Name] {
 			for i, entry := range *oldDents {
 				// Never replace a directory with a file: that drops the whole subtree.
 				if entry.Name == dent.Name && (fsmgr.IsDir(dent.Mode) || !fsmgr.IsDir(entry.Mode)) {
-					replace = true
 					*oldDents = append((*oldDents)[:i], (*oldDents)[i+1:]...)
 					break
 				}
 			}
 		}
 
-		if replace {
-			uniqueName = dent.Name
-		} else {
-			uniqueName = genUniqueName(dent.Name, *oldDents)
+		uniqueName := dent.Name
+		if nameExists(*oldDents, uniqueName) {
+			uniqueName = genUniqueName(dent.Name, taken)
 		}
-		if uniqueName != "" {
-			newDent := fsmgr.NewDirent(dent.ID, uniqueName, dent.Mode, dent.Mtime, user, dent.Size)
-			*oldDents = append(*oldDents, newDent)
-			*names = append(*names, uniqueName)
-		} else {
+		if uniqueName == "" {
 			err := fmt.Errorf("failed to generate unique name for %s", dent.Name)
 			return err
 		}
+		taken[uniqueName] = true
+		added[uniqueName] = true
+		newDent := fsmgr.NewDirent(dent.ID, uniqueName, dent.Mode, dent.Mtime, user, dent.Size)
+		*oldDents = append(*oldDents, newDent)
+		*names = append(*names, uniqueName)
 	}
 
 	sort.Sort(Dirents(*oldDents))
@@ -2500,23 +2534,11 @@ func addNewEntries(repo *repomgr.Repo, user string, oldDents *[]*fsmgr.SeafDiren
 	return nil
 }
 
-func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
-	var uniqueName string
-	var name string
+func genUniqueName(fileName string, taken map[string]bool) string {
+	uniqueName := fileName
 	i := 1
-	dot := strings.LastIndex(fileName, ".")
-	if dot < 0 {
-		name = fileName
-	} else {
-		name = fileName[:dot]
-	}
-	uniqueName = fileName
-	for nameExists(entries, uniqueName) && i <= duplicateNamesCount {
-		if dot < 0 {
-			uniqueName = fmt.Sprintf("%s (%d)", name, i)
-		} else {
-			uniqueName = fmt.Sprintf("%s (%d).%s", name, i, fileName[dot+1:])
-		}
+	for taken[uniqueName] && i <= duplicateNamesCount {
+		uniqueName = numberedName(fileName, i)
 		i++
 	}
 
@@ -2525,6 +2547,32 @@ func genUniqueName(fileName string, entries []*fsmgr.SeafDirent) string {
 	}
 
 	return ""
+}
+
+// Clients skip files with a longer name.
+const maxNameBytes = 255
+
+// numberedName adds a number before the extension and shortens the name to fit the limit.
+func numberedName(fileName string, i int) string {
+	name, ext := fileName, ""
+	if dot := strings.LastIndex(fileName, "."); dot >= 0 {
+		name, ext = fileName[:dot], fileName[dot:]
+	}
+	number := fmt.Sprintf(" (%d)", i)
+	room := maxNameBytes - len(number) - len(ext)
+	if room < min(len(name), utf8.UTFMax) {
+		// The extension leaves no space for the name, so shorten it as well.
+		name, ext = fileName, ""
+		room = maxNameBytes - len(number)
+	}
+	if len(name) > room {
+		for room > 0 && !utf8.RuneStart(name[room]) {
+			room--
+		}
+		name = name[:room]
+	}
+
+	return name + number + ext
 }
 
 func nameExists(entries []*fsmgr.SeafDirent, fileName string) bool {
@@ -3555,7 +3603,7 @@ func uploadBlksAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
 		return err
 	}
 
-	if err := doUploadBlks(rsp, r, fsm); err != nil {
+	if err := doUploadBlks(rsp, r, fsm, false); err != nil {
 		formatJSONError(rsp, err)
 		return err
 	}
@@ -3563,7 +3611,22 @@ func uploadBlksAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
 	return nil
 }
 
-func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appError {
+func updateBlksAPICB(rsp http.ResponseWriter, r *http.Request) *appError {
+	fsm, err := parseUploadHeaders(r)
+	if err != nil {
+		formatJSONError(rsp, err)
+		return err
+	}
+
+	if err := doUploadBlks(rsp, r, fsm, true); err != nil {
+		formatJSONError(rsp, err)
+		return err
+	}
+
+	return nil
+}
+
+func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData, isUpdate bool) *appError {
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		return &appError{nil, "", http.StatusBadRequest}
 	}
@@ -3577,13 +3640,30 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		return appErr
 	}
 
-	parentDir := normalizeUTF8Path(r.FormValue("parent_dir"))
-	if parentDir == "" {
-		msg := "No parent_dir given.\n"
-		return &appError{nil, msg, http.StatusBadRequest}
+	var parentDir, fileName string
+	if isUpdate {
+		targetFile := normalizeUTF8Path(r.FormValue("target_file"))
+		if targetFile == "" {
+			msg := "No target_file given.\n"
+			return &appError{nil, msg, http.StatusBadRequest}
+		}
+		targetFile = filepath.Join("/", targetFile)
+		parentDir, fileName = filepath.Dir(targetFile), filepath.Base(targetFile)
+		replaceExisted = true
+	} else {
+		parentDir = normalizeUTF8Path(r.FormValue("parent_dir"))
+		if parentDir == "" {
+			msg := "No parent_dir given.\n"
+			return &appError{nil, msg, http.StatusBadRequest}
+		}
+		fileName = normalizeUTF8Path(r.FormValue("file_name"))
+		if fileName == "" {
+			msg := "No file_name given.\n"
+			return &appError{nil, msg, http.StatusBadRequest}
+		}
 	}
 
-	if !isParentMatched(fsm.parentDir, parentDir) {
+	if fsm.parentDir != "" && !isParentMatched(fsm.parentDir, parentDir) {
 		msg := "Parent dir doesn't match."
 		return &appError{nil, msg, http.StatusForbidden}
 	}
@@ -3595,12 +3675,6 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		if err == nil {
 			lastModify = t.Unix()
 		}
-	}
-
-	fileName := normalizeUTF8Path(r.FormValue("file_name"))
-	if fileName == "" {
-		msg := "No file_name given.\n"
-		return &appError{nil, msg, http.StatusBadRequest}
 	}
 
 	fileSizeStr := r.FormValue("file_size")
@@ -3629,11 +3703,6 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		return err
 	}
 
-	if fsm.parentDir != "" && !isParentMatched(fsm.parentDir, parentDir) {
-		msg := "Parent dir doesn't match."
-		return &appError{nil, msg, http.StatusForbidden}
-	}
-
 	blockIDsJSON := r.FormValue("blockids")
 	if blockIDsJSON == "" {
 		msg := "No blockids given.\n"
@@ -3645,7 +3714,10 @@ func doUploadBlks(rsp http.ResponseWriter, r *http.Request, fsm *recvData) *appE
 		return appErr
 	}
 	_, ok = r.Form["ret-json"]
-	if ok {
+	if isUpdate {
+		rsp.Header().Set("Content-Type", "application/json; charset=utf-8")
+		rsp.Write([]byte(fileID))
+	} else if ok {
 		obj := make(map[string]interface{})
 		obj["id"] = fileID
 
@@ -3723,7 +3795,7 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 		return "", &appError{err, "", http.StatusInternalServerError}
 	}
 
-	fileID, appErr := indexExistedFileBlocks(repoID, repo.Version, blkIDs, fileSize)
+	fileID, appErr := indexExistedFileBlocks(repo.StoreID, repo.Version, blkIDs, fileSize)
 	if appErr != nil {
 		return "", appErr
 	}
@@ -3751,6 +3823,9 @@ func commitFileBlocks(repoID, parentDir, fileName, blockIDsJSON, user string, fi
 			return "", &appError{err, "", http.StatusInternalServerError}
 		}
 	}
+
+	// This also updates the size.
+	go mergeVirtualRepoPool.AddTask(repo.ID)
 
 	return fileID, nil
 }

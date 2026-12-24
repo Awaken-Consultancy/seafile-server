@@ -83,6 +83,54 @@ class Checks:
         assert status == 200 and name in self.names(self.repo), f"upload {status}: {body[:200]!r}"
         return "250 byte name uploaded"
 
+    def batch_collision(self):
+        """An auto-numbered file must not be replaced later in the same request."""
+        repo = self.new_repo("batch")
+        self.srv.api("POST", f"/api2/repos/{repo}/dir/?p=/docs", b"operation=mkdir")
+        status, body = self.upload(repo, [("docs", b"first"), ("docs (1)", b"second")], replace="1")
+        assert status == 200, (status, body[:200])
+        assert self.names(repo)["docs"] == "dir"
+        assert self.srv.read(repo, "docs (1)") == b"second"
+        assert self.srv.read(repo, "docs (2)") == b"first"
+        return "directory and both files kept"
+
+    def retry_final_chunk(self):
+        """Reject a bad last chunk without losing the prefix or replacing the old file."""
+        repo = self.new_repo("chunks")
+        assert self.upload(repo, [("test.txt", b"old")])[0] == 200
+
+        def send(chunk, span):
+            link = self.srv.api("GET", f"/api2/repos/{repo}/update-link/?p=/")
+            body, mime = multipart({"target_file": "/test.txt"}, [("test.txt", chunk)])
+            headers = {"Content-Type": mime, "Content-Disposition": 'attachment; filename="test.txt"',
+                       "Content-Range": f"bytes {span}/5"}
+            try:
+                self.srv.api("POST", link, body, raw=True, headers=headers)
+                return 200
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        assert send(b"ab", "0-1") == 200
+        for bad in (b"c", b"cdef"):
+            assert send(bad, "2-4") == 400
+            assert self.srv.read(repo, "test.txt") == b"old"
+        assert send(b"cde", "2-4") == 200
+        assert self.srv.read(repo, "test.txt") == b"abcde"
+        return "short and oversized chunks refused, retry kept the prefix"
+
+    def block_update_keeps_folder(self):
+        """Follow a real block update link with a directory as the target."""
+        repo = self.new_repo("blocks")
+        self.srv.api("POST", f"/api2/repos/{repo}/dir/?p=/docs", b"operation=mkdir")
+        assert self.upload(repo, [("seed", b"keep")], parent_dir="/docs")[0] == 200
+        link = self.srv.api("GET", f"/api2/repos/{repo}/update-blks-link/?p=/")
+        block = hashlib.sha1(b"keep").hexdigest()
+        body, mime = multipart({"target_file": "/docs", "file_size": "4", "blockids": json.dumps([block])}, [])
+        self.srv.api("POST", link + "?commitonly=1", body, raw=True, headers={"Content-Type": mime})
+        assert self.srv.read(repo, "docs/seed") == b"keep"
+        assert self.srv.read(repo, "docs (1)") == b"keep"
+        return "block update kept the folder and stored the file beside it"
+
     def copy_respects_quota(self):
         """#3128: copying inside one library must not go past the quota."""
         repo = self.new_repo("quota")
@@ -296,6 +344,7 @@ def main():
                    timeout=120, interval=1)
         checks = Checks(srv)
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
+                     "batch_collision", "retry_final_chunk", "block_update_keeps_folder",
                      "upload_survives_disconnect", "gc_removes_deleted_library",
                      "damaged_block_refused", "edits_survive_password_change",
                      "update_link_keeps_to_folder", "filehistory_index", "repeat_sync_keeps_device_ip",
