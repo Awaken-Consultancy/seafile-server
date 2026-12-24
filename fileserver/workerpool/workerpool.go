@@ -38,25 +38,31 @@ func (pool *WorkPool) AddTask(args ...interface{}) {
 }
 
 func (pool *WorkPool) run(jobs chan Job) {
-	defer func() {
-		if err := recover(); err != nil {
-			log.Errorf("panic: %v\n%s", err, debug.Stack())
-		}
-	}()
 	defer pool.closer.Done()
 
 	for {
 		select {
 		case job := <-pool.jobs:
-			if job.callback != nil {
-				err := job.callback(job.args...)
-				if err != nil {
-					log.Errorf("failed to call jobs: %v.\n", err)
-				}
-			}
+			job.run()
 		case <-pool.closer.HasBeenClosed():
 			return
 		}
+	}
+}
+
+// run recovers from a panic itself, so that it costs one job and not the worker.
+func (job Job) run() {
+	defer func() {
+		if err := recover(); err != nil {
+			log.Errorf("panic: %v\n%s", err, debug.Stack())
+		}
+	}()
+
+	if job.callback == nil {
+		return
+	}
+	if err := job.callback(job.args...); err != nil {
+		log.Errorf("failed to call jobs: %v.\n", err)
 	}
 }
 

@@ -23,7 +23,8 @@ const mergeVirtualRepoWorkerNumber = 5
 
 var mergeVirtualRepoPool *workerpool.WorkPool
 
-var runningRepo = make(map[string]struct{})
+// Libraries being merged. The value tells whether to merge again afterwards.
+var runningRepo = make(map[string]bool)
 var runningRepoMutex sync.Mutex
 
 func virtualRepoInit() {
@@ -41,23 +42,7 @@ func mergeVirtualRepo(args ...interface{}) error {
 	}
 
 	if virtual {
-		runningRepoMutex.Lock()
-		if _, ok := runningRepo[repoID]; ok {
-			log.Debugf("a task for repo %s is already running", repoID)
-			go mergeVirtualRepoPool.AddTask(repoID)
-			runningRepoMutex.Unlock()
-			return nil
-		}
-		runningRepo[repoID] = struct{}{}
-		runningRepoMutex.Unlock()
-
-		err := mergeRepo(repoID)
-		if err != nil {
-			log.Errorf("%v", err)
-		}
-		runningRepoMutex.Lock()
-		delete(runningRepo, repoID)
-		runningRepoMutex.Unlock()
+		mergeRepoOnce(repoID)
 
 		go updateSizePool.AddTask(repoID)
 
@@ -73,28 +58,59 @@ func mergeVirtualRepo(args ...interface{}) error {
 		if id == excludeRepo {
 			continue
 		}
-		runningRepoMutex.Lock()
-		if _, ok := runningRepo[id]; ok {
-			log.Debugf("a task for repo %s is already running", id)
-			go mergeVirtualRepoPool.AddTask(id)
-			runningRepoMutex.Unlock()
-			continue
-		}
-		runningRepo[id] = struct{}{}
-		runningRepoMutex.Unlock()
-
-		err := mergeRepo(id)
-		if err != nil {
-			log.Errorf("%v", err)
-		}
-		runningRepoMutex.Lock()
-		delete(runningRepo, id)
-		runningRepoMutex.Unlock()
+		mergeRepoOnce(id)
 	}
 
 	go updateSizePool.AddTask(repoID)
 
 	return nil
+}
+
+// mergeRepoOnce merges a virtual repo. If that is already running, it is
+// repeated once the running merge ends.
+func mergeRepoOnce(repoID string) {
+	runningRepoMutex.Lock()
+	if _, ok := runningRepo[repoID]; ok {
+		runningRepo[repoID] = true
+		runningRepoMutex.Unlock()
+		return
+	}
+	runningRepo[repoID] = false
+	runningRepoMutex.Unlock()
+
+	defer func() {
+		runningRepoMutex.Lock()
+		again := runningRepo[repoID]
+		delete(runningRepo, repoID)
+		runningRepoMutex.Unlock()
+		if again {
+			go mergeVirtualRepoPool.AddTask(repoID)
+		}
+	}()
+
+	if err := mergeRepo(repoID); err != nil {
+		log.Errorf("%v", err)
+	}
+}
+
+// requeueUnfinishedTasks queues the merges and size updates that were lost
+// when the server stopped, because the queues are only kept in memory.
+func requeueUnfinishedTasks() {
+	origins, err := repomgr.GetVirtualRepoOrigins()
+	if err != nil {
+		log.Warnf("failed to list libraries with shared folders: %v", err)
+	}
+	for _, id := range origins {
+		mergeVirtualRepoPool.AddTask(id)
+	}
+
+	stale, err := repomgr.GetReposWithStaleSize()
+	if err != nil {
+		log.Warnf("failed to list libraries with an outdated size: %v", err)
+	}
+	for _, id := range stale {
+		updateSizePool.AddTask(id)
+	}
 }
 
 func mergeRepo(repoID string) error {
@@ -309,23 +325,20 @@ func editRepo(repoID, name, desc, user string) error {
 		return err
 	}
 
-	var retryCnt int
-	for retry, err := editRepoNeedRetry(repoID, name, desc, user); err != nil || retry; {
+	for retryCnt := 0; ; retryCnt++ {
+		retry, err := editRepoNeedRetry(repoID, name, desc, user)
 		if err != nil {
-			err := fmt.Errorf("failed to edit repo: %v", err)
-			return err
+			return fmt.Errorf("failed to edit repo: %v", err)
 		}
-		if retryCnt < 3 {
-			random := rand.Intn(10) + 1
-			time.Sleep(time.Duration(random*100) * time.Millisecond)
-			retryCnt++
-		} else {
-			err := fmt.Errorf("stop edit repo %s after 3 retries", repoID)
-			return err
+		if !retry {
+			return nil
 		}
+		if retryCnt == 3 {
+			return fmt.Errorf("stop edit repo %s after 3 retries", repoID)
+		}
+		random := rand.Intn(10) + 1
+		time.Sleep(time.Duration(random*100) * time.Millisecond)
 	}
-
-	return nil
 }
 
 func editRepoNeedRetry(repoID, name, desc, user string) (bool, error) {

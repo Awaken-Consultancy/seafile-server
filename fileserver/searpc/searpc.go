@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
+
+// callTimeout limits one call, so that a stuck server cannot block its callers forever.
+var callTimeout = 60 * time.Second
 
 // Client represents a connections to the RPC server.
 type Client struct {
@@ -61,6 +65,12 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 		}
 	}()
 
+	deadline := time.Now().Add(callTimeout)
+	if err := conn.SetDeadline(deadline); err != nil {
+		hasErr = true
+		return nil, fmt.Errorf("failed to set rpc deadline : %v", err)
+	}
+
 	var req []interface{}
 	req = append(req, funcname)
 	req = append(req, params...)
@@ -93,6 +103,10 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 		if err != nil {
 			return nil, err
 		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			hasErr = true
+			return nil, fmt.Errorf("failed to set rpc deadline : %v", err)
+		}
 		_, err = conn.Write([]byte(header))
 	}
 	if err != nil {
@@ -113,7 +127,7 @@ func (c *Client) Call(funcname string, params ...interface{}) (interface{}, erro
 	_, err = io.ReadFull(reader, buflen)
 	if err != nil {
 		hasErr = true
-		err := fmt.Errorf("failed to read response header from rpc server : %v", err)
+		err := fmt.Errorf("failed to read response header from rpc server : %w", err)
 		return nil, err
 	}
 	retlen := binary.LittleEndian.Uint32(buflen)

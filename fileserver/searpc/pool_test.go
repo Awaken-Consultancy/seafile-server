@@ -2,11 +2,13 @@ package searpc
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // serve answers every request on every connection until the returned stop
@@ -80,4 +82,29 @@ func TestPoolSurvivesServerRestart(t *testing.T) {
 	stop = serve(t, path)
 	defer stop()
 	call()
+}
+
+func TestCallTimesOut(t *testing.T) {
+	dir, err := os.MkdirTemp("", "rpc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "s")
+	// Connections are queued but never answered, like with a stuck server.
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	callTimeout = 100 * time.Millisecond
+	c := Init(path, "test", 2)
+	if _, err := c.Call("ping"); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected a timeout, got %v", err)
+	}
+	if len(c.pool) != 0 {
+		t.Fatal("a timed out connection was pooled")
+	}
 }

@@ -9,6 +9,7 @@ Reuses Server/teardown from the sibling seafile repo's tests/disposable/run.py.
 """
 import argparse
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -219,6 +220,54 @@ class Checks:
             assert status == 200, f"update-{op} in its own folder answered {status}"
         return "other folder refused, own folder updated"
 
+    def db(self, statement):
+        r = subprocess.run(["docker", "exec", f"{self.srv.name}-db", "sh", "-c",
+                            'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb -uroot -N -e "$1" seafile_db', "sh", statement],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    def repeat_sync_keeps_device_ip(self):
+        """A device's second sync must store its address, not its client ID."""
+        client = secrets.token_hex(20)
+        for _ in range(2):
+            status, body = self.sync(self.repo, "GET", f"permission-check/?op=upload&client_id={client}&client_name=pc&client_ver=9.0.0")
+            assert status == 200, f"permission check answered {status}: {body[:200]!r}"
+        ip = self.db(f"SELECT peer_ip FROM RepoTokenPeerInfo WHERE peer_id='{client}'")
+        ipaddress.ip_address(ip)
+        return f"address is {ip}"
+
+    def restart_resumes_background_work(self):
+        """Merges and size updates that were queued when the file server died run after its restart."""
+        repo = self.new_repo("restart")
+        self.srv.api("POST", f"/api2/repos/{repo}/dir/?p=/docs", b"operation=mkdir")
+        shared = self.srv.api("GET", f"/api2/repos/{repo}/dir/sub_repo/?p=/docs&name=docs")["sub_repo_id"]
+
+        def wait(what, done):
+            deadline = time.time() + 90
+            while not done():
+                assert time.time() < deadline, what
+                time.sleep(1)
+
+        def sized():
+            return self.db(f"SELECT s.size FROM RepoSize s JOIN Branch b ON b.repo_id=s.repo_id AND b.commit_id=s.head_id WHERE s.repo_id='{repo}'")
+
+        head = self.db(f"SELECT commit_id FROM Branch WHERE repo_id='{shared}'")
+        base = self.db(f"SELECT base_commit FROM VirtualRepo WHERE repo_id='{shared}'")
+        assert self.upload(repo, [("f.txt", b"hello")], parent_dir="/docs")[0] == 200
+        wait("upload never reached the shared folder", lambda: "f.txt" in self.names(shared))
+        wait("size never computed", lambda: sized() == "5")
+
+        # Put the database back to the moment before the background work.
+        self.db(f"UPDATE Branch SET commit_id='{head}' WHERE repo_id='{shared}'; "
+                f"UPDATE VirtualRepo SET base_commit='{base}' WHERE repo_id='{shared}'; "
+                f"DELETE FROM RepoSize WHERE repo_id='{repo}'")
+        assert "f.txt" not in self.names(shared), "setup did not undo the merge"
+        assert self.exec("pkill", "-KILL", "-x", "fileserver").returncode == 0, "file server not running"
+        wait("shared folder not merged after the restart", lambda: "f.txt" in self.names(shared))
+        wait("size not computed after the restart", lambda: sized() == "5")
+        return "merge and size update done after the restart"
+
     def filehistory_index(self):
         """Startup adds the FileHistory index the shipped SQL forgets."""
         r = self.exec("python3", "/scripts/ensure_indexes.py")
@@ -249,7 +298,8 @@ def main():
         for name in ("folder_kept_on_file_replace", "long_name_upload", "copy_respects_quota",
                      "upload_survives_disconnect", "gc_removes_deleted_library",
                      "damaged_block_refused", "edits_survive_password_change",
-                     "update_link_keeps_to_folder", "filehistory_index"):
+                     "update_link_keeps_to_folder", "filehistory_index", "repeat_sync_keeps_device_ip",
+                     *(["restart_resumes_background_work"] if a.go_fileserver else [])):
             try:
                 results[name] = ("PASS", getattr(checks, name)())
             except Exception as e:

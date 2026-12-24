@@ -280,6 +280,8 @@ func main() {
 
 	virtualRepoInit()
 
+	go RecoverWrapper(requeueUnfinishedTasks)
+
 	initUpload()
 
 	metrics.Init()

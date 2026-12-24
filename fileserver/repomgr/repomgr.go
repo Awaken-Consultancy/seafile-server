@@ -429,12 +429,12 @@ func AddTokenPeerInfo(token, peerID, peerIP, peerName, clientVer string, syncTim
 }
 
 // UpdateTokenPeerInfo update token peer info to RepoTokenPeerInfo table.
-func UpdateTokenPeerInfo(token, peerID, clientVer string, syncTime int64) error {
+func UpdateTokenPeerInfo(token, peerIP, clientVer string, syncTime int64) error {
 	sqlStr := "UPDATE RepoTokenPeerInfo SET " +
 		"peer_ip=?, sync_time=?, client_ver=? WHERE token=?"
 	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
 	defer cancel()
-	if _, err := seafileDB.ExecContext(ctx, sqlStr, peerID, syncTime, clientVer, token); err != nil {
+	if _, err := seafileDB.ExecContext(ctx, sqlStr, peerIP, syncTime, clientVer, token); err != nil {
 		return err
 	}
 	return nil
@@ -587,6 +587,37 @@ func GetVirtualRepoIDsByOrigin(repoID string) ([]string, error) {
 	return ids, nil
 }
 
+// GetVirtualRepoOrigins returns the ids of all repos that have virtual repos.
+func GetVirtualRepoOrigins() ([]string, error) {
+	return queryRepoIDs("SELECT DISTINCT origin_repo FROM VirtualRepo WHERE origin_repo IS NOT NULL")
+}
+
+// GetReposWithStaleSize returns the ids of repos whose size was not computed for their current head.
+func GetReposWithStaleSize() ([]string, error) {
+	return queryRepoIDs("SELECT r.repo_id FROM Repo r JOIN Branch b ON b.repo_id = r.repo_id AND b.name = 'master' " +
+		"LEFT JOIN RepoSize s ON s.repo_id = r.repo_id WHERE s.head_id IS NULL OR s.head_id != b.commit_id")
+}
+
+func queryRepoIDs(sqlStr string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), option.DBOpTimeout)
+	defer cancel()
+	rows, err := seafileDB.QueryContext(ctx, sqlStr)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // DelVirtualRepo deletes virtual repo from database.
 func DelVirtualRepo(repoID string, cloudMode bool) error {
 	err := removeVirtualRepoOndisk(repoID, cloudMode)
@@ -613,26 +644,36 @@ func removeVirtualRepoOndisk(repoID string, cloudMode bool) error {
 	if err != nil {
 		return err
 	}
-	sqlStr = "SELECT name, repo_id, commit_id FROM Branch WHERE repo_id=?"
+	sqlStr = "SELECT name FROM Branch WHERE repo_id=?"
 	rows, err := seafileDB.QueryContext(ctx, sqlStr, repoID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+
+	var names []string
 	for rows.Next() {
-		var name, id, commitID string
-		if err := rows.Scan(&name, &id, &commitID); err != nil {
-			if err != sql.ErrNoRows {
-				return err
-			}
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
 		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// Release the query's connection
+	rows.Close()
+
+	for _, name := range names {
 		sqlStr := "DELETE FROM RepoHead WHERE branch_name = ? AND repo_id = ?"
-		_, err := seafileDB.ExecContext(ctx, sqlStr, name, id)
+		_, err := seafileDB.ExecContext(ctx, sqlStr, name, repoID)
 		if err != nil {
 			return err
 		}
 		sqlStr = "DELETE FROM Branch WHERE name=? AND repo_id=?"
-		_, err = seafileDB.ExecContext(ctx, sqlStr, name, id)
+		_, err = seafileDB.ExecContext(ctx, sqlStr, name, repoID)
 		if err != nil {
 			return err
 		}

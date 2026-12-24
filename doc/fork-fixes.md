@@ -20,8 +20,8 @@ Not changed: #3119 (quota refusal uses HTTP 443). Desktop clients depend on
 The branch also holds the fixes upstream made after 13.0.32, up to `61e09ed`
 (2026-12-21), and the ones from its open fix branches that are not released yet
 (`fix_uaf`, `add_pd_lock`, `check_update`, `check_perm`, `check_quota`, `check_block_and_fs`,
-`fix_sql_injec`, `fix_stack_leak`, `fix_check_err`, `diff_limit` and some smaller
-ones). Different from upstream:
+`fix_sql_injec`, `fix_stack_leak`, `fix_check_err`, `diff_limit`, `fix_retry` and some
+smaller ones). Different from upstream:
 
 - `check_perm` refuses every commit whose encryption settings differ from the
   head. A client with edits from before a password change could then never sync
@@ -29,6 +29,11 @@ ones). Different from upstream:
   merge uses the current settings anyway.
 - The Go RPC connection pool opens a new connection when a pooled one was closed
   by a seaf-server restart.
+- A panic in the Go file server ends one background job, not its worker, and the
+  waiting request gets an error. Calls to seaf-server time out after 60 seconds.
+- The Go file server resumes shared folder merges and size updates that were
+  queued when it stopped. Uploads that are still running are cut off as before.
+- The Go file server stores a device's address on every sync, not its client ID.
 - GC still cleans libraries that keep all history (upstream skips them), so blocks
   of aborted uploads are removed.
 - Left out: the removal of the LDAP code (Seahub 13 still calls it) and the new

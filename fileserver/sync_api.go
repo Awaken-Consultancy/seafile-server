@@ -113,6 +113,14 @@ func getFsId(args ...interface{}) error {
 	resChan := args[0].(chan *calResult)
 	r := args[1].(*http.Request)
 
+	// Answer the waiting request, then let the worker pool log the panic.
+	defer func() {
+		if err := recover(); err != nil {
+			resChan <- &calResult{err: &appError{fmt.Errorf("panic: %v", err), "", http.StatusInternalServerError}}
+			panic(err)
+		}
+	}()
+
 	queries := r.URL.Query()
 
 	serverHead := queries.Get("server-head")
@@ -246,7 +254,7 @@ func permissionCheckCB(rsp http.ResponseWriter, r *http.Request) *appError {
 				return &appError{err, "", http.StatusInternalServerError}
 			}
 		} else {
-			if err := repomgr.UpdateTokenPeerInfo(token, clientID, clientVer, int64(time.Now().Unix())); err != nil {
+			if err := repomgr.UpdateTokenPeerInfo(token, ip, clientVer, int64(time.Now().Unix())); err != nil {
 				err := fmt.Errorf("Failed to update token peer info: %v", err)
 				return &appError{err, "", http.StatusInternalServerError}
 			}
