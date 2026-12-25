@@ -1401,10 +1401,6 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 	}
 	defer file.Close()
 
-	if handler.Size != fsm.rend-fsm.rstart+1 {
-		return &appError{nil, "Chunk size doesn't match Content-Range.\n", http.StatusBadRequest}
-	}
-
 	var f *os.File
 	filePath := filepath.Join("/", parentDir, filename)
 	tmpFile, err := repomgr.GetUploadTmpFile(repoID, filePath)
@@ -1412,17 +1408,41 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 		err := fmt.Errorf("failed to get upload tmp file: %w", err)
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 	}
-	if tmpFile == "" {
-		if fsm.rstart != 0 {
-			return &appError{nil, "Upload offset is invalid.\n", http.StatusBadRequest}
+	// Report an invalid resume offset first, even if the chunk length
+	// is also wrong. Check both before creating or appending to a file.
+	var offset int64
+	if tmpFile != "" {
+		f, err = os.OpenFile(tmpFile, os.O_WRONLY, 0666)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				log.Warnf("upload temp file %s doesn't exist, remove record from db", tmpFile)
+				repomgr.DelUploadTmpFile(repoID, filePath)
+			}
+			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
+		}
+		offset = fi.Size()
+	}
+	if fsm.rstart != offset {
+		return &appError{nil, "Upload offset is invalid.\n", http.StatusBadRequest}
+	}
+	if handler.Size != fsm.rend-fsm.rstart+1 {
+		return &appError{nil, "Chunk size doesn't match Content-Range.\n", http.StatusBadRequest}
+	}
 
+	if tmpFile == "" {
 		tmpDir := filepath.Join(httpTempDir, "cluster-shared")
 		// The random suffix would push long (250+ byte) names past NAME_MAX.
 		f, err = os.CreateTemp(tmpDir, "upload-")
 		if err != nil {
 			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
 		}
+
+		defer f.Close()
 
 		fileMtimeStr := normalizeUTF8Path(r.FormValue("file_mtime"))
 		var mtime int64
@@ -1440,27 +1460,8 @@ func writeBlockDataToTmpFile(r *http.Request, fsm *recvData, formFiles map[strin
 
 		repomgr.AddUploadTmpFile(repoID, filePath, f.Name())
 		tmpFile = f.Name()
-	} else {
-		f, err = os.OpenFile(tmpFile, os.O_WRONLY, 0666)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				log.Warnf("upload temp file %s doesn't exist, remove record from db", tmpFile)
-				repomgr.DelUploadTmpFile(repoID, filePath)
-			}
-			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return &appError{err, "Internal error.\n", http.StatusInternalServerError}
-		}
-		if fsm.rstart != fi.Size() {
-			f.Close()
-			return &appError{nil, "Upload offset is invalid.\n", http.StatusBadRequest}
-		}
 	}
 
-	defer f.Close()
 	_, err = f.Seek(fsm.rstart, 0)
 	if err != nil {
 		return &appError{err, "Internal error.\n", http.StatusInternalServerError}

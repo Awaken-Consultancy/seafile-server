@@ -1047,6 +1047,51 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
 
     abs_path = g_build_path ("/", parent_dir, file_name, NULL);
 
+    temp_file = seaf_repo_manager_get_upload_tmp_file (seaf->repo_mgr,
+                                                       fsm->repo_id,
+                                                       abs_path, &error);
+    if (error) {
+        seaf_warning ("%s\n", error->message);
+        g_clear_error (&error);
+        *error_code = ERROR_INTERNAL;
+        ret = -1;
+        goto out;
+    }
+
+    /* Keep the offset error for retries whose chunk length is also wrong. */
+    gint64 offset = 0;
+    if (temp_file) {
+        tmp_fd = g_open (temp_file, O_WRONLY);
+        if (tmp_fd < 0) {
+            seaf_warning ("Failed to open upload temp file: %s.\n", strerror(errno));
+            if (errno == ENOENT) {
+                seaf_message ("Upload temp file %s doesn't exist, remove record from db.\n",
+                              temp_file);
+                seaf_repo_manager_del_upload_tmp_file (seaf->repo_mgr, fsm->repo_id,
+                                                       abs_path, &error);
+            }
+            *error_code = ERROR_INTERNAL;
+            ret = -1;
+            goto out;
+        }
+
+        if (seaf_fstat (tmp_fd, &st) < 0) {
+            seaf_warning ("Failed to stat upload temp file %s: %s.\n",
+                          temp_file, strerror(errno));
+            *error_code = ERROR_INTERNAL;
+            ret = -1;
+            goto out;
+        }
+
+        offset = (gint64)st.st_size;
+    }
+    if (fsm->rstart != offset) {
+        seaf_warning ("Upload offset is invalid.\n");
+        *error_code = ERROR_UPLOAD_OFFSET;
+        ret = -1;
+        goto out;
+    }
+
     if (seaf_fstat (fsm->fd, &st) < 0) {
         seaf_warning ("Failed to stat block temp file: %s.\n", strerror(errno));
         *error_code = ERROR_INTERNAL;
@@ -1060,25 +1105,7 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
         goto out;
     }
 
-    temp_file = seaf_repo_manager_get_upload_tmp_file (seaf->repo_mgr,
-                                                       fsm->repo_id,
-                                                       abs_path, &error);
-    if (error) {
-        seaf_warning ("%s\n", error->message);
-        g_clear_error (&error);
-        *error_code = ERROR_INTERNAL;
-        ret = -1;
-        goto out;
-    }
-
     if (!temp_file) {
-        if (fsm->rstart != 0) {
-            seaf_warning ("Upload offset is invalid.\n");
-            *error_code = ERROR_UPLOAD_OFFSET;
-            ret = -1;
-            goto out;
-        }
-
         temp_file = g_strdup_printf ("%s/cluster-shared/upload-XXXXXX",
                                      seaf->http_server->http_temp_dir);
         tmp_fd = g_mkstemp_full (temp_file, O_RDWR, cluster_shared_temp_file_mode);
@@ -1112,35 +1139,6 @@ write_block_data_to_tmp_file (RecvFSM *fsm, const char *parent_dir,
             g_unlink (temp_file);
             tmp_fd = -1;
             *error_code = ERROR_INTERNAL;
-            ret = -1;
-            goto out;
-        }
-    } else {
-        tmp_fd = g_open (temp_file, O_WRONLY);
-        if (tmp_fd < 0) {
-            seaf_warning ("Failed to open upload temp file: %s.\n", strerror(errno));
-            if (errno == ENOENT) {
-                seaf_message ("Upload temp file %s doesn't exist, remove record from db.\n",
-                              temp_file);
-                seaf_repo_manager_del_upload_tmp_file (seaf->repo_mgr, fsm->repo_id,
-                                                       abs_path, &error);
-            }
-            *error_code = ERROR_INTERNAL;
-            ret = -1;
-            goto out;
-        }
-
-        if (seaf_fstat (tmp_fd, &st) < 0) {
-            seaf_warning ("Failed to stat upload temp file %s: %s.\n",
-                          temp_file, strerror(errno));
-            *error_code = ERROR_INTERNAL;
-            ret = -1;
-            goto out;
-        }
-
-        if (fsm->rstart != (gint64)st.st_size) {
-            seaf_warning ("Upload offset is invalid.\n");
-            *error_code = ERROR_UPLOAD_OFFSET;
             ret = -1;
             goto out;
         }

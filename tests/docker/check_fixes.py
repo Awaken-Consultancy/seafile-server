@@ -108,9 +108,14 @@ class Checks:
                 self.srv.api("POST", link, body, raw=True, headers=headers)
                 return 200
             except urllib.error.HTTPError as e:
+                if span == "3-4":
+                    assert b"Upload offset is invalid" in e.read()
                 return e.code
 
+        # A wrong offset takes priority over a simultaneous size mismatch.
+        assert send(b"cde", "3-4") == 400
         assert send(b"ab", "0-1") == 200
+        assert send(b"cde", "3-4") == 400
         for bad in (b"c", b"cdef"):
             assert send(bad, "2-4") == 400
             assert self.srv.read(repo, "test.txt") == b"old"

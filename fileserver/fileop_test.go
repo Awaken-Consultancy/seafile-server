@@ -180,13 +180,14 @@ func TestRangedUploadLength(t *testing.T) {
 			}
 			b.commit(testOriginID, testDir(t, map[string]string{"test.txt": old.FileID}))
 			b.allow(testOriginID, op, `{"parent_dir": "/"}`)
-			send := func(content, contentRange string, code int) {
+			send := func(content, contentRange string, code int) string {
 				t.Helper()
 				rsp := post(t, "/"+op+"-api/"+testToken,
 					map[string]string{"parent_dir": "/", "target_file": "/test.txt", "replace": "1"}, content, contentRange)
 				if rsp.Code != code {
 					t.Fatalf("%s returned %d %s, want %d", contentRange, rsp.Code, rsp.Body, code)
 				}
+				return rsp.Body.String()
 			}
 			offset := func(want string) {
 				t.Helper()
@@ -198,11 +199,22 @@ func TestRangedUploadLength(t *testing.T) {
 				}
 			}
 
+			// Clients need the offset error to know they must resynchronize,
+			// even when the body also has the wrong length.
+			badOffset := func() {
+				t.Helper()
+				body := send("def", "bytes 4-5/6", http.StatusBadRequest)
+				if !strings.Contains(body, "Upload offset is invalid") {
+					t.Fatalf("unexpected offset error: %s", body)
+				}
+			}
+			badOffset()
 			send("ab", "bytes 0-2/6", http.StatusBadRequest)
 			if len(b.tmpFiles) != 0 {
 				t.Fatal("a rejected first chunk left a temp file")
 			}
 			send("abc", "bytes 0-2/6", http.StatusOK)
+			badOffset()
 			offset("abc")
 			for _, content := range []string{"d", "defg"} {
 				send(content, "bytes 3-5/6", http.StatusBadRequest)
